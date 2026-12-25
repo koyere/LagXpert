@@ -1,265 +1,358 @@
 package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
+import me.koyere.lagxpert.config.YamlFiles;
+import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.MessageType;
+import me.koyere.lagxpert.utils.RegionizedSweeper;
 import me.koyere.lagxpert.utils.SchedulerWrapper;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
-import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.Tag;
 import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.Directional;
 import org.bukkit.configuration.file.FileConfiguration;
-import org.bukkit.configuration.file.YamlConfiguration;
-import org.bukkit.entity.*;
+import org.bukkit.entity.Boat;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Minecart;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.Vehicle;
+import org.bukkit.entity.minecart.RideableMinecart;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.vehicle.VehicleCreateEvent;
+import org.bukkit.event.block.BlockDispenseEvent;
+import org.bukkit.event.entity.EntityPlaceEvent;
+import org.bukkit.event.vehicle.VehicleDestroyEvent;
 import org.bukkit.event.vehicle.VehicleEnterEvent;
 import org.bukkit.event.vehicle.VehicleExitEvent;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.BoundingBox;
 
-import java.io.File;
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Manages vehicle limits and optimizations.
- * Handles minecarts and boats to prevent excessive server load.
+ * Keeps chunks from filling up with minecarts and boats: a limit when one is
+ * placed, and a periodic removal of empty ones left behind.
  *
- * Fixed in Phase 2: runCleanupTask() now actually removes abandoned vehicles.
- * Added vehicle interaction tracking to distinguish abandoned vs in-use vehicles.
- * Logs all removals and blocked spawns to ActionLogger.
+ * The limit is applied where the item is used (player or dispenser), before the
+ * vehicle exists, so the item stays where it was. VehicleCreateEvent is not used:
+ * it also fires for vehicles arriving through a portal, and cancelling it there
+ * would destroy a chest minecart together with its contents.
  */
 public class VehicleManager implements Listener {
 
-    private boolean enabled;
-    private int maxMinecartsPerChunk;
-    private int maxBoatsPerChunk;
-    private boolean removeAbandonedVehicles;
-    private long abandonedTimeoutMs;
-    private int maxRemovalsPerCycle;
-    private long cleanupInitialDelayTicks;
-    private long cleanupIntervalTicks;
-    private double playerNearbyRadius;
-    private Set<String> disabledWorlds;
+    /** Larger areas could reach into a region of another thread on Folia. */
+    private static final double MAX_NEARBY_RADIUS = 32.0;
 
-    // Track last interaction time for each vehicle
-    private final Map<UUID, Long> vehicleLastInteraction = new ConcurrentHashMap<>();
+    /** Below this squared speed a vehicle counts as standing still. */
+    private static final double STILL = 0.0001;
+
+    private static final long DISPENSER_LOG_INTERVAL_MS = 10_000L;
+
+    private volatile boolean enabled;
+    private volatile int maxMinecartsPerChunk;
+    private volatile int maxBoatsPerChunk;
+    private volatile boolean removeAbandonedVehicles;
+    private volatile long abandonedTimeoutMs;
+    private volatile int keepPerChunk;
+    private volatile int maxRemovalsPerCycle;
+    private volatile double playerNearbyRadius;
+    private volatile Set<String> disabledWorlds = Collections.emptySet();
+
+    private BukkitTask cleanupTask;
+    private long scheduledInterval = -1;
+    private long scheduledDelay = -1;
+
+    /** Last time someone got in or out. Entries end with the timeout, see {@link #runCleanup()}. */
+    private final Map<UUID, Long> lastUsed = new ConcurrentHashMap<>();
+    private final long startedAt = System.currentTimeMillis();
+    private volatile long lastDispenserLog;
 
     public VehicleManager() {
         reloadConfig();
-        startTasks();
     }
 
-    public void reloadConfig() {
-        File file = new File(LagXpert.getInstance().getDataFolder(), "vehicles.yml");
-        if (!file.exists()) {
-            // Never fail silently: a missing file used to leave this subsystem
-            // permanently disabled with no indication anywhere.
-            LagXpert.getInstance().getLogger().warning(
-                    "[VehicleManager] vehicles.yml not found. This module will stay disabled. " +
-                            "Restart the server to regenerate it.");
-            this.enabled = false;
+    public synchronized void reloadConfig() {
+        FileConfiguration config = YamlFiles.load("vehicles.yml");
+
+        maxMinecartsPerChunk = config.getInt("limits.minecarts.per-chunk", 32);
+        maxBoatsPerChunk = config.getInt("limits.boats.per-chunk", 32);
+        removeAbandonedVehicles = config.getBoolean("cleanup.remove-abandoned-vehicles", true);
+        abandonedTimeoutMs = Math.max(60, config.getLong("cleanup.abandoned-timeout-seconds", 1800)) * 1000L;
+        keepPerChunk = Math.max(0, config.getInt("cleanup.keep-per-chunk", 8));
+        maxRemovalsPerCycle = Math.max(1, config.getInt("cleanup.max-removals-per-cycle", 50));
+        playerNearbyRadius = Math.min(MAX_NEARBY_RADIUS,
+                Math.max(0, config.getDouble("cleanup.player-nearby-radius", 16.0)));
+
+        Set<String> worlds = new HashSet<>();
+        for (String world : config.getStringList("disabled-worlds")) {
+            worlds.add(world.toLowerCase(Locale.ROOT));
+        }
+        disabledWorlds = worlds;
+        enabled = config.getBoolean("enabled", true);
+
+        schedule(Math.max(1, config.getLong("cleanup.initial-delay-ticks", 600)),
+                Math.max(200, config.getLong("cleanup.interval-ticks", 6000)));
+    }
+
+    /** Restarts the timer only when its settings changed, so a reload does not postpone it. */
+    private void schedule(long delay, long interval) {
+        if (cleanupTask != null && delay == scheduledDelay && interval == scheduledInterval) {
             return;
         }
-        FileConfiguration config = YamlConfiguration.loadConfiguration(file);
-
-        this.enabled = config.getBoolean("enabled", true);
-        this.maxMinecartsPerChunk = config.getInt("limits.minecarts.per-chunk", 8);
-        this.maxBoatsPerChunk = config.getInt("limits.boats.per-chunk", 5);
-        this.removeAbandonedVehicles = config.getBoolean("cleanup.remove-abandoned-vehicles", true);
-        this.abandonedTimeoutMs = config.getLong("cleanup.abandoned-timeout-seconds", 300) * 1000L;
-        this.maxRemovalsPerCycle = config.getInt("cleanup.max-removals-per-cycle", 50);
-        this.cleanupInitialDelayTicks = config.getLong("cleanup.initial-delay-ticks", 600);
-        this.cleanupIntervalTicks = config.getLong("cleanup.interval-ticks", 6000);
-        this.playerNearbyRadius = config.getDouble("cleanup.player-nearby-radius", 16.0);
-
-        this.disabledWorlds = new HashSet<>();
-        List<String> worlds = config.getStringList("disabled-worlds");
-        for (String w : worlds) {
-            this.disabledWorlds.add(w.toLowerCase());
+        if (cleanupTask != null) {
+            cleanupTask.cancel();
         }
+        scheduledDelay = delay;
+        scheduledInterval = interval;
+        cleanupTask = SchedulerWrapper.runTaskTimer(this::runCleanup, delay, interval);
     }
 
-    private void startTasks() {
-        // Periodic cleanup task for abandoned vehicles
-        SchedulerWrapper.runTaskTimer(this::runCleanupTask,
-                cleanupInitialDelayTicks, cleanupIntervalTicks);
-    }
+    // ─── Limit ──────────────────────────────────────────────────────────
 
-    @EventHandler(priority = EventPriority.NORMAL)
-    public void onVehicleSpawn(VehicleCreateEvent event) {
-        if (!enabled || isDisabledWorld(event.getVehicle().getWorld()))
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onPlace(EntityPlaceEvent event) {
+        Entity vehicle = event.getEntity();
+        boolean minecart = vehicle instanceof Minecart;
+        if (!minecart && !(vehicle instanceof Boat) || !isActiveIn(vehicle.getWorld())) {
             return;
-
-        Vehicle vehicle = event.getVehicle();
+        }
+        int limit = minecart ? maxMinecartsPerChunk : maxBoatsPerChunk;
         Chunk chunk = vehicle.getLocation().getChunk();
+        if (!isFull(chunk, minecart, limit)) {
+            return;
+        }
+        event.setCancelled(true); // The item is only taken after this event.
+        logBlocked(chunk, minecart, limit);
 
-        if (vehicle instanceof Minecart) {
-            long count = Arrays.stream(chunk.getEntities())
-                    .filter(e -> e instanceof Minecart)
-                    .count();
-            if (count >= maxMinecartsPerChunk) {
-                event.setCancelled(true);
-                vehicleLastInteraction.put(vehicle.getUniqueId(), System.currentTimeMillis());
+        Player player = event.getPlayer();
+        if (player != null) {
+            Map<String, Object> values = new HashMap<>();
+            values.put("limit", limit);
+            MessageManager.sendMessage(player, MessageManager.getOrDefault(
+                    minecart ? "limits.minecarts-per-chunk" : "limits.boats-per-chunk",
+                    minecart ? "&cThis chunk already has the maximum of {limit} minecarts."
+                            : "&cThis chunk already has the maximum of {limit} boats.",
+                    values), MessageType.ACTIONBAR);
+            // The client already showed the item as used.
+            SchedulerWrapper.runTaskForEntity(player, player::updateInventory);
+        }
+    }
 
-                ActionLogger.getInstance().log(
-                        ActionLogger.ActionType.VEHICLE_BLOCKED,
-                        chunk.getWorld().getName(),
-                        chunk.getWorld().getName() + "_" + chunk.getX() + "_" + chunk.getZ(),
-                        "Minecart limit reached (" + count + "/" + maxMinecartsPerChunk + ")",
-                        1, "auto", true, 0);
-            }
-        } else if (vehicle instanceof Boat) {
-            long count = Arrays.stream(chunk.getEntities())
-                    .filter(e -> e instanceof Boat)
-                    .count();
-            if (count >= maxBoatsPerChunk) {
-                event.setCancelled(true);
-                vehicleLastInteraction.put(vehicle.getUniqueId(), System.currentTimeMillis());
-
-                ActionLogger.getInstance().log(
-                        ActionLogger.ActionType.VEHICLE_BLOCKED,
-                        chunk.getWorld().getName(),
-                        chunk.getWorld().getName() + "_" + chunk.getX() + "_" + chunk.getZ(),
-                        "Boat limit reached (" + count + "/" + maxBoatsPerChunk + ")",
-                        1, "auto", true, 0);
+    /** A cancelled dispense keeps the item inside the dispenser. */
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onDispense(BlockDispenseEvent event) {
+        if (!enabled) {
+            return;
+        }
+        Block dispenser = event.getBlock();
+        String item = event.getItem().getType().name();
+        boolean minecart = item.equals("MINECART") || item.endsWith("_MINECART");
+        boolean boat = item.endsWith("_BOAT") || item.endsWith("_RAFT");
+        if (!minecart && !boat || dispenser.getType() != Material.DISPENSER || !isActiveIn(dispenser.getWorld())
+                || !(dispenser.getBlockData() instanceof Directional)) {
+            return;
+        }
+        Block front = dispenser.getRelative(((Directional) dispenser.getBlockData()).getFacing());
+        if (!placesVehicle(front, minecart)) {
+            return; // The dispenser will just drop the item.
+        }
+        int limit = minecart ? maxMinecartsPerChunk : maxBoatsPerChunk;
+        if (isFull(front.getChunk(), minecart, limit)) {
+            event.setCancelled(true);
+            // A dispenser on a clock would otherwise fill the action log.
+            long now = System.currentTimeMillis();
+            if (now - lastDispenserLog > DISPENSER_LOG_INTERVAL_MS) {
+                lastDispenserLog = now;
+                logBlocked(front.getChunk(), minecart, limit);
             }
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    private static boolean placesVehicle(Block front, boolean minecart) {
+        Block below = front.getRelative(BlockFace.DOWN);
+        if (minecart) {
+            return Tag.RAILS.isTagged(front.getType())
+                    || front.getType().isAir() && Tag.RAILS.isTagged(below.getType());
+        }
+        return front.getType() == Material.WATER
+                || front.getType().isAir() && below.getType() == Material.WATER;
+    }
+
+    /** Only runs when a vehicle is being placed, so reading the chunk's entities is fine. */
+    private static boolean isFull(Chunk chunk, boolean minecart, int limit) {
+        if (limit < 0) {
+            return false;
+        }
+        int count = 0;
+        for (Entity entity : chunk.getEntities()) {
+            if (minecart ? entity instanceof Minecart : entity instanceof Boat) {
+                count++;
+            }
+        }
+        return count >= limit;
+    }
+
+    private static void logBlocked(Chunk chunk, boolean minecart, int limit) {
+        ActionLogger.getInstance().log(ActionLogger.ActionType.VEHICLE_BLOCKED,
+                chunk.getWorld().getName(), chunkKey(chunk),
+                (minecart ? "Minecart" : "Boat") + " limit reached (" + limit + ")", 1, "auto", true, 0);
+    }
+
+    private static String chunkKey(Chunk chunk) {
+        return chunk.getWorld().getName() + "_" + chunk.getX() + "_" + chunk.getZ();
+    }
+
+    // ─── Use tracking ───────────────────────────────────────────────────
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onVehicleEnter(VehicleEnterEvent event) {
-        if (!enabled) return;
-        vehicleLastInteraction.put(event.getVehicle().getUniqueId(), System.currentTimeMillis());
+        markUsed(event.getVehicle());
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onVehicleExit(VehicleExitEvent event) {
-        if (!enabled) return;
-        // Update timestamp when player exits — starts the abandonment timer
-        vehicleLastInteraction.put(event.getVehicle().getUniqueId(), System.currentTimeMillis());
+        markUsed(event.getVehicle());
     }
 
-    /**
-     * Removes abandoned vehicles across every enabled world.
-     *
-     * Dispatched per chunk rather than iterating worlds inline: entity removal
-     * must happen on the thread that owns the chunk, which is the only correct
-     * form on Folia. The removal budget is shared across the whole cycle.
-     */
-    private void runCleanupTask() {
-        if (!enabled || !removeAbandonedVehicles) return;
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onVehicleDestroy(VehicleDestroyEvent event) {
+        lastUsed.remove(event.getVehicle().getUniqueId());
+    }
 
-        java.util.List<World> targets = new java.util.ArrayList<>();
+    private void markUsed(Vehicle vehicle) {
+        if (enabled && isPlainVehicle(vehicle)) {
+            lastUsed.put(vehicle.getUniqueId(), System.currentTimeMillis());
+        }
+    }
+
+    // ─── Abandoned vehicles ─────────────────────────────────────────────
+
+    private void runCleanup() {
+        // An entry older than the timeout says the same as no entry.
+        long oldest = System.currentTimeMillis() - abandonedTimeoutMs;
+        lastUsed.values().removeIf(time -> time < oldest);
+
+        if (!enabled || !removeAbandonedVehicles) {
+            return;
+        }
+        List<World> worlds = new ArrayList<>();
         for (World world : Bukkit.getWorlds()) {
-            if (!isDisabledWorld(world)) {
-                targets.add(world);
+            if (isActiveIn(world)) {
+                worlds.add(world);
             }
         }
-
-        java.util.concurrent.atomic.AtomicInteger budget =
-                new java.util.concurrent.atomic.AtomicInteger(Math.max(1, maxRemovalsPerCycle));
-
-        me.koyere.lagxpert.utils.RegionizedSweeper.sweep(
-                targets, "vehicle-cleanup",
-                chunk -> cleanupVehiclesInChunk(chunk, budget),
-                result -> {
-                    if (result.getTotal() > 0 && LagXpert.getInstance() != null) {
-                        LagXpert.getInstance().getLogger().info(
-                                "[VehicleManager] Cleanup complete: removed " +
-                                        result.getTotal() + " abandoned vehicles.");
-                    }
-                });
+        AtomicInteger budget = new AtomicInteger(maxRemovalsPerCycle);
+        RegionizedSweeper.sweep(worlds, "vehicle-cleanup", chunk -> cleanChunk(chunk, budget), result -> {
+            if (result.getTotal() > 0) {
+                LagXpert.getInstance().getLogger().info(
+                        "Removed " + result.getTotal() + " abandoned vehicle(s) from crowded chunks.");
+            }
+        });
     }
 
     /**
-     * Removes abandoned vehicles from a single chunk.
-     *
-     * Runs on the thread that owns the chunk.
-     *
-     * @param budget shared remaining-removals budget for the whole cycle
-     * @return number of vehicles removed from this chunk
+     * Runs on the thread that owns the chunk. Only chunks holding more empty
+     * vehicles than keep-per-chunk are touched, and only down to that number.
      */
-    private int cleanupVehiclesInChunk(Chunk chunk, java.util.concurrent.atomic.AtomicInteger budget) {
+    private int cleanChunk(Chunk chunk, AtomicInteger budget) {
+        if (budget.get() <= 0) {
+            return 0;
+        }
         long now = System.currentTimeMillis();
-        World world = chunk.getWorld();
-        int removed = 0;
-
-        {
-            {
-                for (Entity entity : chunk.getEntities()) {
-                    if (budget.get() <= 0) break;
-                    if (!(entity instanceof Vehicle)) continue;
-
-                    Vehicle vehicle = (Vehicle) entity;
-
-                    // Skip vehicles with passengers (actively being used)
-                    if (!vehicle.getPassengers().isEmpty()) continue;
-
-                    // Check abandonment: no interaction for timeout period
-                    Long lastInteraction = vehicleLastInteraction.get(vehicle.getUniqueId());
-                    long inactiveTime;
-                    if (lastInteraction != null) {
-                        inactiveTime = now - lastInteraction;
-                    } else {
-                        // Never interacted with since tracking started — use entity ticks lived
-                        inactiveTime = vehicle.getTicksLived() * 50L; // ticks to ms
-                    }
-
-                    if (inactiveTime < abandonedTimeoutMs) continue;
-
-                    // Safety: don't remove storage minecarts with items near players
-                    if (vehicle instanceof org.bukkit.entity.minecart.StorageMinecart) {
-                        org.bukkit.entity.minecart.StorageMinecart storageCart =
-                                (org.bukkit.entity.minecart.StorageMinecart) vehicle;
-                        if (!storageCart.getInventory().isEmpty()) {
-                            double radiusSq = playerNearbyRadius * playerNearbyRadius;
-                            boolean playerNearby = false;
-                            for (Player p : world.getPlayers()) {
-                                if (p.getLocation().distanceSquared(vehicle.getLocation()) < radiusSq) {
-                                    playerNearby = true;
-                                    break;
-                                }
-                            }
-                            if (playerNearby) continue;
-                        }
-                    }
-
-                    // Actually remove the vehicle
-                    try {
-                        String detail = vehicle.getType().name() +
-                                " at " + vehicle.getLocation().getBlockX() + "," +
-                                vehicle.getLocation().getBlockZ();
-                        vehicle.remove();
-                        removed++;
-                        budget.decrementAndGet();
-
-                        ActionLogger.getInstance().log(
-                                ActionLogger.ActionType.VEHICLE_REMOVED,
-                                world.getName(),
-                                world.getName() + "_" + chunk.getX() + "_" + chunk.getZ(),
-                                detail,
-                                1, "auto", true, 0);
-
-                        vehicleLastInteraction.remove(vehicle.getUniqueId());
-                    } catch (Exception e) {
-                        if (LagXpert.getInstance() != null) {
-                            LagXpert.getInstance().getLogger().warning(
-                                    "[VehicleManager] Failed to remove vehicle: " + e.getMessage());
-                        }
-                    }
+        int empty = 0;
+        List<Entity> abandoned = new ArrayList<>(0);
+        for (Entity entity : chunk.getEntities()) {
+            if (isPlainVehicle(entity) && isUnclaimed(entity)) {
+                empty++;
+                if (isAbandoned(entity, now)) {
+                    abandoned.add(entity);
                 }
             }
         }
-
+        int excess = Math.min(empty - keepPerChunk, abandoned.size());
+        if (excess <= 0 || isPlayerNear(chunk)) {
+            return 0;
+        }
+        int removed = 0;
+        for (Entity vehicle : abandoned) {
+            if (removed >= excess || budget.getAndDecrement() <= 0) {
+                break;
+            }
+            vehicle.remove();
+            lastUsed.remove(vehicle.getUniqueId());
+            removed++;
+        }
+        if (removed > 0) {
+            ActionLogger.getInstance().log(ActionLogger.ActionType.VEHICLE_REMOVED,
+                    chunk.getWorld().getName(), chunkKey(chunk),
+                    removed + " abandoned of " + empty + " empty vehicles", removed, "auto", true, 0);
+        }
         return removed;
     }
 
-    private boolean isDisabledWorld(World world) {
-        return disabledWorlds.contains(world.getName().toLowerCase());
+    /**
+     * Ordinary minecarts and boats. Chest, hopper, furnace, command, spawner and TNT
+     * minecarts and chest boats are always there for a purpose and never removed,
+     * and neither are horses and other animals, which Bukkit also calls vehicles.
+     */
+    private static boolean isPlainVehicle(Entity entity) {
+        return entity instanceof RideableMinecart
+                || entity instanceof Boat && !(entity instanceof InventoryHolder);
+    }
+
+    private static boolean isUnclaimed(Entity entity) {
+        return entity.isValid()
+                && entity.getPassengers().isEmpty()
+                && !entity.isInsideVehicle()
+                && entity.getCustomName() == null
+                && entity.getPersistentDataContainer().isEmpty()
+                && entity.getScoreboardTags().isEmpty()
+                && !entity.isInvulnerable()
+                && entity.hasGravity();
+    }
+
+    private boolean isAbandoned(Entity entity, long now) {
+        // Uses from before the last restart are unknown, so the wait starts again there.
+        long used = Math.max(startedAt, now - entity.getTicksLived() * 50L);
+        Long known = lastUsed.get(entity.getUniqueId());
+        if (known != null) {
+            used = Math.max(used, known);
+        }
+        return now - used >= abandonedTimeoutMs && entity.getVelocity().setY(0).lengthSquared() < STILL;
+    }
+
+    private boolean isPlayerNear(Chunk chunk) {
+        if (playerNearbyRadius <= 0) {
+            return false;
+        }
+        int x = chunk.getX() << 4;
+        int z = chunk.getZ() << 4;
+        BoundingBox area = new BoundingBox(x, -4096, z, x + 16, 4096, z + 16)
+                .expand(playerNearbyRadius, 0, playerNearbyRadius);
+        try {
+            return !chunk.getWorld().getNearbyEntities(area, entity -> entity instanceof Player).isEmpty();
+        } catch (RuntimeException e) {
+            return true; // Part of the area belongs to another region: leave the vehicles for now.
+        }
+    }
+
+    private boolean isActiveIn(World world) {
+        return enabled && !disabledWorlds.contains(world.getName().toLowerCase(Locale.ROOT));
     }
 }

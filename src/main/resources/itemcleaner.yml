@@ -1,131 +1,106 @@
-# LagXpert - Item Cleaner and Abyss System Configuration
+# LagXpert - Item cleaner and abyss
 # -----------------------------------------------------------------------------
-# This file configures the automatic ground item clearing task and the Abyss
-# item recovery system.
+# Clears dropped items from the ground, and lets players take back what was theirs.
+# Turn the whole module on or off with modules.item-cleaner in config.yml.
 #
-# IMPORTANT: The entire Item Cleaner module (which includes the Abyss system)
-# must first be enabled via 'modules.item-cleaner: true' in the main 'config.yml'.
-# Settings in this file only apply if that master module toggle is active.
+# Never removed: named or unpickable display items (shops, holograms), items another
+# plugin manages, and everything protected by the options below.
 # -----------------------------------------------------------------------------
 
 item-cleaner:
-  # Settings for the automatic ground item clearing task.
-
-  # Interval (in server ticks) between each automatic cleanup run.
-  # 1 second = 20 ticks. For example, 6000 ticks = 5 minutes.
-  # WARNING: Setting this value too low (e.g., below 600 ticks / 30 seconds)
-  # can potentially impact server performance, especially on busy servers.
+  # Time between two cleanups, in ticks (20 ticks = 1 second). 6000 = 5 minutes.
+  # Vanilla already removes items after 5 minutes, so longer values have little use.
   interval-ticks: 6000
 
-  # Initial delay (in server ticks) before the first automatic cleanup run
-  # occurs after the server starts or the plugin is enabled/reloaded.
-  # If not specified, it often defaults to 'interval-ticks'.
+  # Time before the first cleanup after the server starts, in ticks.
   initial-delay-ticks: 6000
 
-  # Specify which worlds the automatic item cleaner should operate in.
-  # - To enable for all worlds, add "all" (lowercase) to the list.
-  # - To specify particular worlds, list their names exactly.
-  # Example for specific worlds:
-  # enabled-worlds:
+  # A scheduled cleanup, and its warning, is skipped when fewer removable items than
+  # this are on the ground. A few items cost nothing. Use 1 to always clean.
+  min-items: 20
+
+  # Items dropped less than this many seconds ago are never cleared.
+  min-age-seconds: 30
+
+  # Never clear what a player drops on death. The items still despawn as in vanilla.
+  protect-death-drops: true
+
+  # Never clear named, enchanted or described items, filled shulker boxes and bundles,
+  # and custom items of other plugins. Set to false if mob farms leave too many
+  # enchanted weapons on the ground.
+  protect-valuable-items: true
+
+  # Worlds to clean. "all" means every world; otherwise list world names, for example:
   #   - "world"
   #   - "world_nether"
-  # Example for all worlds:
-  # enabled-worlds:
-  #   - "all"
-  # Default is "all". Listing specific world names instead means the cleaner is
-  # SILENT in every world you do not list: no items are cleared there and the
-  # warning message is not sent to players standing there. If you list worlds,
-  # LagXpert logs a summary on startup showing which worlds are covered and which
-  # are not, so a typo or a forgotten world is visible instead of silent.
+  # Players in worlds that are not listed see no messages. /clearitems <world> works
+  # in every world.
   enabled-worlds:
     - "all"
-    # - "world"
-    # - "world_nether"
-    # - "world_the_end"
 
-  # List of item material names (from Bukkit's Material enum, e.g., DIAMOND_SWORD)
-  # that should be EXCLUDED from automatic removal. These items will be ignored by the cleaner.
-  # Comparisons are case-insensitive.
-  # Example:
+  # Items that are never cleared, by material name, for example:
   # excluded-items:
-  #   - "DIAMOND_PICKAXE"
-  #   - "NETHERITE_SWORD"
+  #   - "DIAMOND"
+  #   - "NETHERITE_SCRAP"
   excluded-items: []
-  
-  # Enhanced broken block tracking settings
-  # This system tracks when players break blocks and provides a grace period
-  # during which dropped items from those blocks won't be cleaned up
+
+  # Protects what drops when a player breaks a block, so miners and builders have time
+  # to pick it up. The time only runs while the chunk is loaded.
   broken-block-tracking:
-    # Enable/disable the broken block tracking system
     enabled: true
-    
-    # Default grace period (in seconds) for items from broken blocks
-    # Items dropped from recently broken blocks won't be cleaned for this duration
-    default-grace-period-seconds: 180  # 3 minutes
-    
-    # Custom grace periods for specific valuable materials (in seconds)
-    # These override the default grace period for specific block types
+
+    # Seconds of protection for the drops of any block.
+    default-grace-period-seconds: 180
+
+    # Seconds for certain blocks. Deepslate ores use the value of the normal ore.
+    # Vanilla despawns items after 300 seconds, so more than that changes nothing.
     custom-grace-periods:
-      # Extremely valuable blocks get extended grace periods
-      DIAMOND_ORE: 300          # 5 minutes
+      DIAMOND_ORE: 300
       EMERALD_ORE: 300
       ANCIENT_DEBRIS: 300
-      
-      # Valuable ores get medium grace periods
-      GOLD_ORE: 240            # 4 minutes
+      GOLD_ORE: 240
       IRON_ORE: 240
-      COAL_ORE: 240
-      
-      # Storage blocks get very long grace periods (players need time to sort)
-      CHEST: 600               # 10 minutes
-      TRAPPED_CHEST: 600
-      BARREL: 600
-      
-      # Spawners get maximum grace period (extremely rare and valuable)
-      SPAWNER: 900             # 15 minutes
+      # Includes the contents of a broken container.
+      CHEST: 300
+      TRAPPED_CHEST: 300
+      BARREL: 300
 
   warning:
-    # Enable or disable the broadcast warning message before items are automatically cleared.
+    # Tell players before a scheduled cleanup.
     enabled: true
-
-    # How many seconds before the actual cleanup the warning message should be broadcast.
+    # How many seconds before.
     time-seconds: 10
 
+  # Leave a message empty ("") to turn it off.
   messages:
-    # Message broadcast to all players to warn about impending item cleanup.
-    # Placeholder: {seconds} - will be replaced with the value from 'time-seconds' above.
+    # {seconds} = time left
     warning: "&e[LagXpert] &7Ground items will be cleared in &c{seconds}&7 seconds!"
-
-    # Message broadcast after items have been automatically cleared by the task.
-    # Placeholder: {count} - will be replaced with the number of items cleared.
+    # {count} = number of item stacks removed
     cleaned: "&a[LagXpert] &fCleared &e{count}&f ground item(s)."
 
-# Abyss Item Recovery System
-# Allows players to recover items that were cleared by the ItemCleanerTask or
-# through manual /clearitems commands, for a limited duration.
+# The abyss keeps cleared items for a while. Their owner gets them back with /abyss.
+# The owner is the player who dropped the item, broke the block or died. Drops of mobs
+# and farms have no owner and are not kept.
 abyss:
-  # Enable or disable the Abyss system.
-  # Note: The Abyss system will only function if this is true AND the main
-  # 'item-cleaner' module (in config.yml) is also enabled.
+  # Also needs modules.item-cleaner in config.yml.
   enabled: true
 
-  # Duration (in seconds) for which cleared items are kept in the abyss
-  # before being permanently deleted and becoming unrecoverable.
-  retention-seconds: 120
+  # How long items can be recovered, in seconds.
+  retention-seconds: 300
 
-  # Maximum number of individual item stacks that can be stored in the abyss per player.
-  # When this limit is reached for a player, the oldest items in their abyss
-  # are removed to make space for newly cleared items.
+  # Item stacks kept per player. When it is full the oldest ones are lost.
   max-items-per-player: 30
 
+  # Set to true if your worlds have separate inventories (creative and survival, for
+  # example), so that nobody carries items from one to the other through /abyss.
+  same-world-only: false
+
+  # Leave a message empty ("") to turn it off.
   messages:
-    # Message sent to a player when they successfully recover items from their abyss.
-    # Placeholder: {count} - number of item stacks recovered.
+    # Sent to the owner after a cleanup. {count} = item stacks, {time} = time to get them back
+    saved: "&7{count} of your items were cleared. Use &e/abyss &7within {time} to get them back."
+    # {count} = item stacks recovered
     recover: "&aYou recovered &f{count} &aitem(s) from the abyss."
-
-    # Message sent to a player if their abyss is empty or all stored items have expired.
     empty: "&7You have no items to recover from the abyss."
-
-    # Message sent to a player if item recovery was only partial because their inventory was full.
-    # Some items might have been dropped on the ground in this case.
-    recover-fail-full-inv: "&cYour inventory was full! Some recovered items may have been dropped on the ground."
+    # {count} = item stacks that did not fit; they stay in the abyss
+    inventory-full: "&cYour inventory is full. &f{count} &citem(s) are still in the abyss: make room and use /abyss again."

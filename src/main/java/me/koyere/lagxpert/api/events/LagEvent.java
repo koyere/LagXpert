@@ -1,5 +1,6 @@
 package me.koyere.lagxpert.api.events;
 
+import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList; // Still needed for the abstract getHandlers() return type
@@ -18,6 +19,7 @@ public abstract class LagEvent extends Event {
      * @param chunk The chunk relevant to this event. Must not be null.
      */
     public LagEvent(Chunk chunk) {
+        super(!Bukkit.isPrimaryThread());
         if (chunk == null) {
             throw new IllegalArgumentException("Chunk cannot be null for LagEvent");
         }

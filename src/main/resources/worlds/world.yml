@@ -1,22 +1,43 @@
-# LagXpert - Per-World Configuration for: world
-# This file allows you to override global settings for this specific world.
-# Only include settings you want to override - missing settings will use global defaults.
-# You can copy any setting from the main config files (mobs.yml, storage.yml, etc.) here.
+# LagXpert - Settings only for the world "world"
+# -----------------------------------------------------------------------------
+# This is an example: every line is commented out, so it changes nothing yet.
 #
-# Example overrides:
-# limits:
-#   mobs-per-chunk: 30        # Override global mob limit
-#   hoppers-per-chunk: 5      # Override global hopper limit
+# To use it:
+#   1. In config.yml set  per-world-settings.enabled: true
+#   2. Remove the # in front of the lines you want (keep the spaces after it).
+#   3. Run /lagxpert reload
 #
-# monitoring:
-#   tps:
-#     alert-thresholds:
-#       warning: 16.0         # Different TPS warning for this world
-#
-# Remove or comment out sections you don't want to override.
+# Whatever you leave out uses the global value from mobs.yml, storage.yml,
+# entitycleanup.yml or chunks.yml. A limit of 0 means "no limit".
+# For another world, copy this file and name it after the world: myworld.yml
+# -----------------------------------------------------------------------------
 
-# Example overrides for overworld
-# limits:
-#   mobs-per-chunk: 40
-#   hoppers-per-chunk: 8
-# Remove the # to activate these overrides
+# Limits per chunk.
+#limits:
+#  mobs-per-chunk: 40
+#  hoppers-per-chunk: 48
+#  chests-per-chunk: 128
+#  furnaces-per-chunk: 64
+#  blast_furnaces-per-chunk: 32
+#  smokers-per-chunk: 32
+#  barrels-per-chunk: 128
+#  droppers-per-chunk: 48
+#  dispensers-per-chunk: 48
+#  shulker_boxes-per-chunk: 64
+#  tnt-per-chunk: 64
+#  pistons-per-chunk: 96
+#  observers-per-chunk: 96
+
+# Entity cleanup trims a chunk that holds more entities than this.
+#entity-cleanup:
+#  advanced:
+#    max-entities-per-chunk: 200
+
+#chunk-management:
+#  auto-unload:
+#    # Minutes without players nearby before a chunk is unloaded.
+#    inactivity-threshold-minutes: 15
+#  preload:
+#    # No loading ahead of players in this world. Only matters while
+#    # chunk-management.preload.enabled is true in chunks.yml.
+#    enabled: false

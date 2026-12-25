@@ -2,614 +2,482 @@ package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
 import me.koyere.lagxpert.utils.ConfigManager;
-import me.koyere.lagxpert.utils.SchedulerWrapper;
 import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.RegionizedSweeper;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
-import org.bukkit.Location;
 import org.bukkit.World;
-import org.bukkit.entity.*;
-import org.bukkit.metadata.MetadataValue;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Mob;
+import org.bukkit.entity.Player;
+import org.bukkit.permissions.PermissionAttachmentInfo;
 import org.bukkit.scheduler.BukkitTask;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntConsumer;
 
 /**
- * Smart mob management system that efficiently handles mob limits per chunk.
- * Automatically removes excess mobs while protecting important entities.
- * Designed to be lag-free and performant even with thousands of entities.
- * 
- * Performance optimizations:
- * - Processes chunks asynchronously when possible
- * - Uses region-based scheduling on Folia for optimal performance
- * - Batches entity operations to minimize server load
- * - Implements smart cooldowns to prevent excessive processing
+ * Keeps every loaded chunk at or below its mob limit.
+ *
+ * Mobs that come back by themselves are removed first. Farm animals only when the
+ * owner allows it, and anything that belongs to a player or plugin never. A chunk
+ * over its limit is trimmed a few mobs per tick until it fits.
  */
 public class SmartMobManager {
-    
-    private static SmartMobManager instance;
-    private final AtomicInteger totalMobsRemoved = new AtomicInteger(0);
-    private final AtomicInteger protectedMobsSkipped = new AtomicInteger(0);
-    
-    // Chunk processing cooldowns to prevent lag
-    private final ConcurrentHashMap<String, Long> chunkLastProcessed = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Integer> chunkMobCounts = new ConcurrentHashMap<>();
-    
-    // Task management
-    private BukkitTask mainTask = null;
-    private final Set<BukkitTask> chunkTasks = Collections.synchronizedSet(new HashSet<>());
-    
-    // Processing configuration
-    private static final int MAX_CHUNKS_PER_TICK = 5; // Prevent lag spikes
-    private static final int CHUNK_PROCESSING_COOLDOWN_MS = 30000; // 30 seconds between chunk processing
-    private static final int MAX_MOBS_TO_REMOVE_PER_CHUNK_PER_TICK = 10; // Gradual removal
-    
-    private SmartMobManager() {}
-    
+
+    private static final SmartMobManager INSTANCE = new SmartMobManager();
+
+    private static final String LIMIT_PERMISSION = "lagxpert.limits.mobs.";
+    private static final String BYPASS_PERMISSION = "lagxpert.bypass.mobs";
+
+    /** Reading every permission of a player is slow, and spawns ask many times per second. */
+    private static final long PLAYER_LIMIT_CACHE_MS = 5_000L;
+
+    /** A sweep that has not finished after this long is considered lost. */
+    private static final long SWEEP_STALE_MS = 600_000L;
+
+    private final AtomicInteger totalMobsRemoved = new AtomicInteger();
+    private final AtomicInteger protectedMobsSkipped = new AtomicInteger();
+
+    /** Chunk -> time until which it is left alone. */
+    private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
+    private final Set<String> activeChunks = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, PlayerLimit> playerLimits = new ConcurrentHashMap<>();
+
+    private final AtomicLong sweepStartedAt = new AtomicLong();
+    private volatile BukkitTask scanTask;
+
+    private SmartMobManager() {
+    }
+
     public static SmartMobManager getInstance() {
-        if (instance == null) {
-            instance = new SmartMobManager();
-        }
-        return instance;
+        return INSTANCE;
     }
-    
-    /**
-     * Starts the smart mob management system.
-     */
+
+    // ─── Lifecycle ──────────────────────────────────────────────────────
+
+    /** Starts the periodic scan, or restarts it with the current settings. */
     public void startManagement() {
-        if (mainTask != null && !mainTask.isCancelled()) {
-            mainTask.cancel();
-        }
-        
-        if (!ConfigManager.isMobsModuleEnabled() || !ConfigManager.isAutoMobRemovalEnabled()) {
+        stopManagement();
+        if (!isEnabled()) {
             return;
         }
-        
-        // Start main scanning task with configurable interval
-        int scanInterval = ConfigManager.getMobScanIntervalTicks();
-        mainTask = SchedulerWrapper.runTaskTimer(this::scanAndManageMobs, 100L, scanInterval);
-        
-        LagXpert.getInstance().getLogger().info("[SmartMobManager] Started with scan interval: " + scanInterval + " ticks");
+        int interval = ConfigManager.getMobScanIntervalTicks();
+        scanTask = SchedulerWrapper.runTaskTimer(this::scheduledSweep, 100L, interval);
     }
-    
-    /**
-     * Stops the smart mob management system.
-     */
+
     public void stopManagement() {
-        if (mainTask != null) {
-            mainTask.cancel();
-            mainTask = null;
+        BukkitTask task = scanTask;
+        scanTask = null;
+        if (task != null) {
+            task.cancel();
         }
-        
-        // Cancel all chunk-specific tasks
-        synchronized (chunkTasks) {
-            chunkTasks.forEach(BukkitTask::cancel);
-            chunkTasks.clear();
-        }
+        sweepStartedAt.set(0L);
     }
-    
-    /**
-     * Main scanning method that processes all loaded chunks intelligently.
-     */
-    private void scanAndManageMobs() {
-        if (!ConfigManager.isMobsModuleEnabled()) {
+
+    private static boolean isEnabled() {
+        return ConfigManager.isMobsModuleEnabled() && ConfigManager.isAutoMobRemovalEnabled();
+    }
+
+    // ─── Sweeps ─────────────────────────────────────────────────────────
+
+    private void scheduledSweep() {
+        long now = System.currentTimeMillis();
+        long startedAt = sweepStartedAt.get();
+        if (!isEnabled() || (startedAt != 0L && now - startedAt < SWEEP_STALE_MS)) {
             return;
         }
-        
-        long startTime = System.currentTimeMillis();
-        int chunksProcessed = 0;
-        int totalMobsFound = 0;
-        int totalMobsRemovedThisCycle = 0;
-        
-        List<Chunk> chunksToProcess = getChunksToProcess();
-        
-        for (Chunk chunk : chunksToProcess) {
-            if (chunksProcessed >= MAX_CHUNKS_PER_TICK) {
-                break; // Prevent lag spikes
+        sweepStartedAt.set(now);
+        sweepAll(false, removed -> {
+            sweepStartedAt.set(0L);
+            forgetExpired();
+            if (removed > 0 && ConfigManager.isDebugEnabled()) {
+                LagXpert.getInstance().getLogger().info("Removed " + removed + " excess mobs.");
             }
-            
-            try {
-                ChunkMobData mobData = analyzeChunkMobs(chunk);
-                totalMobsFound += mobData.getTotalMobs();
-                
-                if (mobData.needsProcessing()) {
-                    int removed = processChunkMobs(chunk, mobData);
-                    totalMobsRemovedThisCycle += removed;
-                    chunksProcessed++;
-                }
-                
-            } catch (Exception e) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().warning(
-                        "[SmartMobManager] Error processing chunk " + chunk.getX() + "," + chunk.getZ() + ": " + e.getMessage()
-                    );
-                }
-            }
-        }
-        
-        long duration = System.currentTimeMillis() - startTime;
-        
-        // Log statistics if enabled or if significant activity occurred
-        if (ConfigManager.isDebugEnabled() || totalMobsRemovedThisCycle > 0) {
-            LagXpert.getInstance().getLogger().info(String.format(
-                "[SmartMobManager] Scan completed in %dms: %d chunks processed, %d mobs found, %d mobs removed",
-                duration, chunksProcessed, totalMobsFound, totalMobsRemovedThisCycle
-            ));
-        }
+        });
     }
-    
+
     /**
-     * Gets list of chunks that need mob processing, prioritized by need.
+     * Trims every loaded chunk now, ignoring the per-chunk cooldown.
+     *
+     * @param onComplete receives the number of mobs really removed, on the global thread
      */
-    private List<Chunk> getChunksToProcess() {
-        List<Chunk> allChunks = new ArrayList<>();
-        long currentTime = System.currentTimeMillis();
-        
+    public void sweep(IntConsumer onComplete) {
+        if (!isEnabled()) {
+            if (onComplete != null) {
+                onComplete.accept(0);
+            }
+            return;
+        }
+        sweepAll(true, onComplete);
+    }
+
+    private void sweepAll(boolean ignoreCooldown, IntConsumer onComplete) {
+        List<World> worlds = new ArrayList<>();
         for (World world : Bukkit.getWorlds()) {
-            if (!isWorldEnabled(world)) {
-                continue;
-            }
-            
-            for (Chunk chunk : world.getLoadedChunks()) {
-                String chunkKey = getChunkKey(chunk);
-                
-                // Check if chunk needs processing based on cooldown
-                Long lastProcessed = chunkLastProcessed.get(chunkKey);
-                if (lastProcessed != null && (currentTime - lastProcessed) < CHUNK_PROCESSING_COOLDOWN_MS) {
-                    continue;
-                }
-                
-                // Quick pre-check: does this chunk have entities?
-                if (chunk.getEntities().length > 0) {
-                    allChunks.add(chunk);
-                }
+            if (isWorldEnabled(world) && ConfigManager.getMaxMobsPerChunk(world) > 0) {
+                worlds.add(world);
             }
         }
-        
-        // Sort chunks by priority (most problematic first)
-        allChunks.sort(this::compareChunkPriority);
-        
-        return allChunks;
+        Tally tally = new Tally(onComplete);
+        RegionizedSweeper.sweep(worlds, "mob-limits",
+                chunk -> trimChunk(chunk, ignoreCooldown, tally),
+                result -> tally.finish(0));
     }
-    
-    /**
-     * Compares chunks to determine processing priority.
-     * Higher priority = more urgent need for mob management.
-     */
-    private int compareChunkPriority(Chunk chunk1, Chunk chunk2) {
-        String key1 = getChunkKey(chunk1);
-        String key2 = getChunkKey(chunk2);
-        
-        // Prioritize chunks with known high mob counts
-        Integer count1 = chunkMobCounts.getOrDefault(key1, 0);
-        Integer count2 = chunkMobCounts.getOrDefault(key2, 0);
-        
-        // Higher mob count = higher priority (process first)
-        return Integer.compare(count2, count1);
+
+    private void forgetExpired() {
+        long now = System.currentTimeMillis();
+        cooldowns.values().removeIf(until -> until <= now);
+        playerLimits.values().removeIf(limit -> limit.expiresAt <= now);
     }
-    
+
     /**
-     * Analyzes a chunk's mob situation without making changes.
-     */
-    private ChunkMobData analyzeChunkMobs(Chunk chunk) {
-        Entity[] entities = chunk.getEntities();
-        
-        List<LivingEntity> livingEntities = new ArrayList<>();
-        List<Player> playersInChunk = new ArrayList<>();
-        boolean hasBypassPermission = false;
-        
-        // Categorize entities
-        for (Entity entity : entities) {
-            if (entity instanceof Player) {
-                Player player = (Player) entity;
-                playersInChunk.add(player);
-                if (player.hasPermission("lagxpert.bypass.mobs")) {
-                    hasBypassPermission = true;
-                }
-            } else if (entity instanceof LivingEntity) {
-                livingEntities.add((LivingEntity) entity);
-            }
-        }
-        
-        // Cache mob count for priority sorting
-        String chunkKey = getChunkKey(chunk);
-        chunkMobCounts.put(chunkKey, livingEntities.size());
-        
-        return new ChunkMobData(chunk, livingEntities, playersInChunk, hasBypassPermission);
-    }
-    
-    /**
-     * Processes a chunk's mobs, removing excess while protecting important entities.
-     */
-    private int processChunkMobs(Chunk chunk, ChunkMobData mobData) {
-        // Skip if players have bypass permission
-        if (mobData.hasBypassPermission()) {
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info(
-                    "[SmartMobManager] Skipping chunk " + chunk.getX() + "," + chunk.getZ() + " - player has bypass permission"
-                );
-            }
-            return 0;
-        }
-        
-        // Adaptive engine combines continuous health scaling with the emergency
-        // state multiplier, so removal thresholds tighten as the server degrades.
-        int mobLimit = AdaptiveThresholdEngine.getInstance().getEffectiveMobLimit(chunk.getWorld());
-        List<LivingEntity> livingEntities = mobData.getLivingEntities();
-        int currentCount = livingEntities.size();
-        
-        if (currentCount <= mobLimit) {
-            return 0; // No action needed
-        }
-        
-        int excessMobs = currentCount - mobLimit;
-        int mobsToRemove = Math.min(excessMobs, MAX_MOBS_TO_REMOVE_PER_CHUNK_PER_TICK);
-        
-        // Get list of mobs that can be safely removed
-        List<LivingEntity> removableMobs = getRemovableMobs(livingEntities);
-        
-        if (removableMobs.isEmpty()) {
-            protectedMobsSkipped.addAndGet(currentCount);
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info(
-                    "[SmartMobManager] All mobs in chunk " + chunk.getX() + "," + chunk.getZ() + " are protected"
-                );
-            }
-            return 0;
-        }
-        
-        // Remove excess mobs (up to the limit per tick)
-        int actuallyRemoved = removeMobsGradually(chunk, removableMobs, mobsToRemove);
-        
-        // Update processing timestamp
-        chunkLastProcessed.put(getChunkKey(chunk), System.currentTimeMillis());
-        
-        // Log corrective action to audit trail
-        if (actuallyRemoved > 0) {
-            String chunkKey = getChunkKey(chunk);
-            String triggeredBy = EmergencyController.getInstance().getCurrentState() != 
-                    EmergencyController.ServerState.NORMAL ? "emergency" : "auto";
-            ActionLogger.getInstance().log(
-                    ActionLogger.ActionType.MOB_REMOVED_BULK,
-                    chunk.getWorld().getName(),
-                    chunkKey,
-                    "Removed: " + actuallyRemoved + ", Original: " + currentCount + ", Limit: " + mobLimit,
-                    actuallyRemoved, triggeredBy, true, 0);
-        }
-        
-        // Notify nearby players if configured
-        if (actuallyRemoved > 0 && ConfigManager.shouldNotifyMobRemoval()) {
-            notifyPlayersOfMobRemoval(mobData.getPlayersInChunk(), actuallyRemoved, currentCount, mobLimit);
-        }
-        
-        return actuallyRemoved;
-    }
-    
-    /**
-     * Filters mobs to identify which ones can be safely removed.
-     * Protects named mobs, tamed animals, and plugin-created entities.
-     */
-    private List<LivingEntity> getRemovableMobs(List<LivingEntity> allMobs) {
-        List<LivingEntity> removable = new ArrayList<>();
-        
-        for (LivingEntity mob : allMobs) {
-            if (shouldProtectEntity(mob)) {
-                continue;
-            }
-            removable.add(mob);
-        }
-        
-        // Sort by removal priority (remove least important first)
-        removable.sort(this::compareMobRemovalPriority);
-        
-        return removable;
-    }
-    
-    /**
-     * Determines if an entity should be protected from removal.
-     */
-    private boolean shouldProtectEntity(LivingEntity entity) {
-        // Never remove players
-        if (entity instanceof Player) {
-            return true;
-        }
-        
-        // Protect named entities
-        if (ConfigManager.shouldProtectNamedMobs()) {
-            String customName = entity.getCustomName();
-            if (customName != null && !customName.trim().isEmpty()) {
-                return true;
-            }
-        }
-        
-        // Protect tamed animals
-        if (ConfigManager.shouldProtectTamedMobs() && entity instanceof Tameable) {
-            Tameable tameable = (Tameable) entity;
-            if (tameable.isTamed()) {
-                return true;
-            }
-        }
-        
-        // Protect leashed entities
-        if (ConfigManager.shouldProtectLeashedMobs() && entity.isLeashed()) {
-            return true;
-        }
-        
-        // Protect entities with equipment
-        if (ConfigManager.shouldProtectEquippedMobs() && hasSignificantEquipment(entity)) {
-            return true;
-        }
-        
-        // Protect persistent entities (won't despawn naturally)
-        if (!entity.getRemoveWhenFarAway()) {
-            return true;
-        }
-        
-        // Protect entities created by other plugins
-        if (hasPluginMetadata(entity)) {
-            return true;
-        }
-        
-        // Protect specific entity types from configuration
-        List<String> protectedTypes = ConfigManager.getProtectedMobTypes();
-        String entityType = entity.getType().name().toUpperCase();
-        if (protectedTypes.stream().anyMatch(type -> type.equalsIgnoreCase(entityType))) {
-            return true;
-        }
-        
-        // Protect villagers with trades
-        if (entity instanceof Villager) {
-            Villager villager = (Villager) entity;
-            if (villager.getRecipes().size() > 0) {
-                return true;
-            }
-        }
-        
-        return false;
-    }
-    
-    /**
-     * Checks if an entity has significant equipment worth protecting.
-     */
-    private boolean hasSignificantEquipment(LivingEntity entity) {
-        if (entity.getEquipment() == null) {
-            return false;
-        }
-        
-        // Check for non-air items in any equipment slot
-        return (entity.getEquipment().getItemInMainHand() != null && !entity.getEquipment().getItemInMainHand().getType().isAir()) ||
-               (entity.getEquipment().getItemInOffHand() != null && !entity.getEquipment().getItemInOffHand().getType().isAir()) ||
-               (entity.getEquipment().getHelmet() != null && !entity.getEquipment().getHelmet().getType().isAir()) ||
-               (entity.getEquipment().getChestplate() != null && !entity.getEquipment().getChestplate().getType().isAir()) ||
-               (entity.getEquipment().getLeggings() != null && !entity.getEquipment().getLeggings().getType().isAir()) ||
-               (entity.getEquipment().getBoots() != null && !entity.getEquipment().getBoots().getType().isAir());
-    }
-    
-    /**
-     * Checks if an entity has metadata from other plugins.
-     */
-    private boolean hasPluginMetadata(LivingEntity entity) {
-        for (MetadataValue metadata : entity.getMetadata("plugin-created")) {
-            if (metadata.value() != null) {
-                return true;
-            }
-        }
-        
-        // Check for other common plugin metadata keys
-        String[] commonKeys = {"mythicmob", "custom-entity", "protected", "boss", "special"};
-        for (String key : commonKeys) {
-            if (!entity.getMetadata(key).isEmpty()) {
-                return true;
-            }
-        }
-        
-        return false;
-    }
-    
-    /**
-     * Compares mobs to determine removal priority.
-     * Lower priority mobs are removed first.
-     */
-    private int compareMobRemovalPriority(LivingEntity mob1, LivingEntity mob2) {
-        // Prioritize by configured entity priority
-        int priority1 = getEntityRemovalPriority(mob1);
-        int priority2 = getEntityRemovalPriority(mob2);
-        
-        if (priority1 != priority2) {
-            return Integer.compare(priority1, priority2);
-        }
-        
-        // Secondary sort: prefer removing entities without AI goals
-        boolean hasAI1 = mob1.hasAI();
-        boolean hasAI2 = mob2.hasAI();
-        
-        if (hasAI1 != hasAI2) {
-            return Boolean.compare(hasAI1, hasAI2); // Remove non-AI mobs first
-        }
-        
-        // Tertiary sort: prefer removing baby animals (they grow up anyway)
-        if (mob1 instanceof Ageable && mob2 instanceof Ageable) {
-            boolean isAdult1 = ((Ageable) mob1).isAdult();
-            boolean isAdult2 = ((Ageable) mob2).isAdult();
-            
-            if (isAdult1 != isAdult2) {
-                return Boolean.compare(isAdult1, isAdult2); // Remove babies first
-            }
-        }
-        
-        return 0; // Equal priority
-    }
-    
-    /**
-     * Gets removal priority for an entity type (lower = remove first).
-     */
-    private int getEntityRemovalPriority(LivingEntity entity) {
-        // Configure these priorities based on server needs
-        switch (entity.getType()) {
-            case CHICKEN:
-            case COW: 
-            case PIG:
-            case SHEEP:
-                return 1; // Low priority (farm animals)
-                
-            case ZOMBIE:
-            case SKELETON:
-            case SPIDER:
-            case CREEPER:
-                return 2; // Medium priority (common hostiles)
-                
-            case VILLAGER:
-            case HORSE:
-                return 5; // High priority (valuable)
-                
-            case WITHER:
-            case ENDER_DRAGON:
-                return 10; // Never remove (bosses)
-                
-            default:
-                return 3; // Default priority
-        }
-    }
-    
-    /**
-     * Removes mobs gradually to prevent lag spikes.
-     */
-    private int removeMobsGradually(Chunk chunk, List<LivingEntity> removableMobs, int targetCount) {
-        int removed = 0;
-        
-        for (int i = 0; i < Math.min(targetCount, removableMobs.size()); i++) {
-            LivingEntity mob = removableMobs.get(i);
-            
-            try {
-                if (mob.isValid() && !mob.isDead()) {
-                    // Use region-specific scheduling on Folia for better performance
-                    SchedulerWrapper.runTaskForChunk(chunk, () -> {
-                        if (mob.isValid() && !mob.isDead()) {
-                            mob.remove();
-                        }
-                    });
-                    
-                    removed++;
-                    totalMobsRemoved.incrementAndGet();
-                }
-            } catch (Exception e) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().warning(
-                        "[SmartMobManager] Failed to remove mob: " + e.getMessage()
-                    );
-                }
-            }
-        }
-        
-        return removed;
-    }
-    
-    /**
-     * Notifies players in a chunk about mob removal.
-     */
-    private void notifyPlayersOfMobRemoval(List<Player> players, int removed, int originalCount, int limit) {
-        if (players.isEmpty()) {
-            return;
-        }
-        
-        String message = ConfigManager.getMobRemovalNotificationMessage()
-            .replace("{removed}", String.valueOf(removed))
-            .replace("{original}", String.valueOf(originalCount))
-            .replace("{limit}", String.valueOf(limit))
-            .replace("{remaining}", String.valueOf(originalCount - removed));
-        
-        String formattedMessage = MessageManager.color(message);
-        
-        for (Player player : players) {
-            if (player.isOnline() && player.hasPermission("lagxpert.notifications.mob-removal")) {
-                player.sendMessage(formattedMessage);
-            }
-        }
-    }
-    
-    /**
-     * Checks if mob management is enabled for a specific world.
-     */
-    private boolean isWorldEnabled(World world) {
-        List<String> enabledWorlds = ConfigManager.getMobManagementEnabledWorlds();
-        return enabledWorlds.stream().anyMatch(w ->
-            w.equalsIgnoreCase("all") || w.equalsIgnoreCase(world.getName())
-        );
-    }
-    
-    /**
-     * Generates a unique key for a chunk.
-     */
-    private String getChunkKey(Chunk chunk) {
-        return chunk.getWorld().getName() + "_" + chunk.getX() + "_" + chunk.getZ();
-    }
-    
-    /**
-     * Forces immediate processing of a specific chunk (for commands/API).
+     * Trims one chunk now, for commands and other tasks. Large excesses continue
+     * over the next ticks.
+     *
+     * @return mobs removed during this call; 0 when the caller is on another
+     *         region's thread and the work had to be scheduled
      */
     public int processChunkImmediately(Chunk chunk) {
-        if (!ConfigManager.isMobsModuleEnabled()) {
+        if (!isEnabled() || !isWorldEnabled(chunk.getWorld())) {
             return 0;
         }
-        
-        ChunkMobData mobData = analyzeChunkMobs(chunk);
-        if (mobData.needsProcessing()) {
-            return processChunkMobs(chunk, mobData);
+        if (!SchedulerWrapper.isOwned(chunk.getWorld(), chunk.getX(), chunk.getZ())) {
+            SchedulerWrapper.runTaskForChunk(chunk, () -> trimIfLoaded(chunk, true));
+            return 0;
         }
-        
-        return 0;
+        return trimChunk(chunk, true, new Tally(null));
     }
-    
+
+    /** Asks for a trim next tick unless the chunk was handled recently. Cheap enough for events. */
+    public void requestTrim(Chunk chunk) {
+        if (isEnabled() && isWorldEnabled(chunk.getWorld()) && !isCoolingDown(chunkKey(chunk))) {
+            SchedulerWrapper.runTaskForChunk(chunk, () -> trimIfLoaded(chunk, false));
+        }
+    }
+
+    private void trimIfLoaded(Chunk chunk, boolean ignoreCooldown) {
+        if (chunk.isLoaded()) {
+            trimChunk(chunk, ignoreCooldown, new Tally(null));
+        }
+    }
+
+    private boolean isCoolingDown(String key) {
+        Long until = cooldowns.get(key);
+        return until != null && System.currentTimeMillis() < until;
+    }
+
+    // ─── Trimming one chunk ─────────────────────────────────────────────
+
+    private int trimChunk(Chunk chunk, boolean ignoreCooldown, Tally tally) {
+        Entity[] entities = EntityProtection.loadedEntities(chunk);
+        if (entities.length == 0) {
+            return 0;
+        }
+
+        List<Mob> mobs = new ArrayList<>(entities.length);
+        List<Player> players = new ArrayList<>(2);
+        for (Entity entity : entities) {
+            if (entity instanceof Mob) {
+                mobs.add((Mob) entity);
+            } else if (entity instanceof Player) {
+                players.add((Player) entity);
+            }
+        }
+
+        int limit = resolveLimit(chunk.getWorld(), players);
+        if (limit <= 0 || mobs.size() <= limit) {
+            return 0;
+        }
+
+        String key = chunkKey(chunk);
+        if ((!ignoreCooldown && isCoolingDown(key)) || !activeChunks.add(key)) {
+            return 0;
+        }
+
+        Trim trim;
+        try {
+            cooldowns.put(key, System.currentTimeMillis() + ConfigManager.getMobChunkCooldownSeconds() * 1000L);
+            trim = new Trim(chunk, key, selectVictims(mobs, mobs.size() - limit), mobs.size(), limit, players, tally);
+        } catch (RuntimeException e) {
+            activeChunks.remove(key);
+            throw e;
+        }
+        if (trim.victims.isEmpty()) {
+            activeChunks.remove(key);
+            return 0;
+        }
+        tally.start();
+        return removeBatch(trim);
+    }
+
+    private List<Mob> selectVictims(List<Mob> mobs, int excess) {
+        Set<String> protectedTypes = new HashSet<>();
+        for (String type : ConfigManager.getProtectedMobTypes()) {
+            protectedTypes.add(type.toUpperCase(Locale.ROOT));
+        }
+        boolean farmAnimals = ConfigManager.shouldRemoveFarmAnimals();
+
+        List<Mob> expendable = new ArrayList<>();
+        List<Mob> passive = new ArrayList<>();
+        for (Mob mob : mobs) {
+            EntityProtection.Kind kind = EntityProtection.kindOf(mob);
+            if (kind == EntityProtection.Kind.PRECIOUS
+                    || (kind == EntityProtection.Kind.PASSIVE && !farmAnimals)
+                    || protectedTypes.contains(mob.getType().name())
+                    || isProtected(mob)) {
+                continue;
+            }
+            (kind == EntityProtection.Kind.EXPENDABLE ? expendable : passive).add(mob);
+        }
+        protectedMobsSkipped.addAndGet(mobs.size() - expendable.size() - passive.size());
+
+        // The ones that have been piling up the longest go first.
+        Comparator<Mob> oldestFirst = Comparator.comparingInt(Mob::getTicksLived).reversed();
+        expendable.sort(oldestFirst);
+        passive.sort(oldestFirst);
+        expendable.addAll(passive);
+        return expendable.size() <= excess ? expendable : new ArrayList<>(expendable.subList(0, excess));
+    }
+
+    /** Cheap checks first: this runs for every mob of an overcrowded chunk. */
+    private static boolean isProtected(Mob mob) {
+        return EntityProtection.isKeptByGame(mob)
+                || EntityProtection.isRidingOrRidden(mob)
+                || (ConfigManager.shouldProtectNamedMobs() && EntityProtection.isNamed(mob))
+                || (ConfigManager.shouldProtectTamedMobs() && EntityProtection.isTamed(mob))
+                || (ConfigManager.shouldProtectLeashedMobs() && EntityProtection.isLeashed(mob))
+                || EntityProtection.isStaged(mob)
+                || (ConfigManager.shouldProtectPluginMobs() && EntityProtection.hasForeignData(mob))
+                || (ConfigManager.shouldProtectEquippedMobs() && EntityProtection.hasValuableGear(mob));
+    }
+
+    /** Removes the next few mobs and continues next tick until the list is done. */
+    private int removeBatch(Trim trim) {
+        boolean firstBatch = trim.next == 0;
+        int end = Math.min(trim.next + ConfigManager.getMobRemovalsPerTick(), trim.victims.size());
+        int removedNow = 0;
+        boolean continues = false;
+        try {
+            while (trim.next < end) {
+                Mob mob = trim.victims.get(trim.next++);
+                // Between batches a mob may have moved to another region, been tamed or named.
+                if (!firstBatch && (!SchedulerWrapper.isOwned(mob) || isProtected(mob))) {
+                    continue;
+                }
+                if (mob.isValid()) {
+                    mob.remove();
+                    removedNow++;
+                }
+            }
+            if (trim.next < trim.victims.size()) {
+                continues = !SchedulerWrapper.runTaskForRegionLater(trim.world, trim.chunkX, trim.chunkZ,
+                        () -> removeBatch(trim), 1L).isCancelled();
+            }
+        } finally {
+            trim.removed += removedNow;
+            totalMobsRemoved.addAndGet(removedNow);
+            if (!continues) {
+                finish(trim);
+            }
+        }
+        return removedNow;
+    }
+
+    private void finish(Trim trim) {
+        activeChunks.remove(trim.key);
+        trim.tally.finish(trim.removed);
+        if (trim.removed == 0) {
+            return;
+        }
+        boolean strained = EmergencyController.getInstance().getCurrentState()
+                != EmergencyController.ServerState.NORMAL;
+        ActionLogger.getInstance().log(ActionLogger.ActionType.MOB_REMOVED_BULK,
+                trim.world.getName(), trim.key,
+                trim.removed + " surplus mobs removed at " + ((trim.chunkX << 4) + 8) + " " + ((trim.chunkZ << 4) + 8)
+                        + " in " + trim.world.getName() + " (" + trim.original + " in the chunk, limit " + trim.limit + ")",
+                trim.removed, strained ? "emergency" : "auto", true, 0);
+        if (ConfigManager.shouldNotifyMobRemoval()) {
+            notifyPlayers(trim);
+        }
+    }
+
+    private static void notifyPlayers(Trim trim) {
+        String permission = ConfigManager.getMobRemovalNotificationPermission();
+        String message = null;
+        for (Player player : trim.players) {
+            if (permission != null && !permission.isEmpty() && !player.hasPermission(permission)) {
+                continue;
+            }
+            if (message == null) {
+                message = MessageManager.color(ConfigManager.getMobRemovalNotificationMessage()
+                        .replace("{removed}", String.valueOf(trim.removed))
+                        .replace("{original}", String.valueOf(trim.original))
+                        .replace("{limit}", String.valueOf(trim.limit))
+                        .replace("{remaining}", String.valueOf(trim.original - trim.removed)));
+            }
+            player.sendMessage(message);
+        }
+    }
+
+    // ─── Limits ─────────────────────────────────────────────────────────
+
     /**
-     * Gets statistics about mob management.
+     * The mob limit in force for a chunk right now, or 0 when there is none.
+     *
+     * A player in the chunk with the bypass permission lifts it, and a
+     * 'lagxpert.limits.mobs.N' permission replaces it. Otherwise it is the
+     * configured limit, tightened while the server is under load.
      */
+    public int resolveLimit(World world, Collection<Player> playersInChunk) {
+        if (ConfigManager.getMaxMobsPerChunk(world) <= 0) {
+            return 0;
+        }
+        int personalLimit = 0;
+        for (Player player : playersInChunk) {
+            PlayerLimit limit = limitOf(player);
+            if (limit.bypass) {
+                return 0;
+            }
+            personalLimit = Math.max(personalLimit, limit.mobs);
+        }
+        return personalLimit > 0
+                ? personalLimit : AdaptiveThresholdEngine.getInstance().getEffectiveMobLimit(world);
+    }
+
+    public boolean hasBypass(Player player) {
+        return limitOf(player).bypass;
+    }
+
+    public void forgetPlayer(UUID playerId) {
+        playerLimits.remove(playerId);
+    }
+
+    private PlayerLimit limitOf(Player player) {
+        long now = System.currentTimeMillis();
+        PlayerLimit cached = playerLimits.get(player.getUniqueId());
+        if (cached != null && now < cached.expiresAt) {
+            return cached;
+        }
+        int highest = 0;
+        for (PermissionAttachmentInfo info : player.getEffectivePermissions()) {
+            String permission = info.getPermission();
+            if (info.getValue() && permission.startsWith(LIMIT_PERMISSION)) {
+                try {
+                    highest = Math.max(highest, Integer.parseInt(permission.substring(LIMIT_PERMISSION.length())));
+                } catch (NumberFormatException ignored) {
+                    // Not a number, for example the wildcard.
+                }
+            }
+        }
+        PlayerLimit fresh = new PlayerLimit(player.hasPermission(BYPASS_PERMISSION), highest,
+                now + PLAYER_LIMIT_CACHE_MS);
+        playerLimits.put(player.getUniqueId(), fresh);
+        return fresh;
+    }
+
+    private static boolean isWorldEnabled(World world) {
+        for (String name : ConfigManager.getMobManagementEnabledWorlds()) {
+            if (name.equalsIgnoreCase("all") || name.equalsIgnoreCase(world.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String chunkKey(Chunk chunk) {
+        return chunk.getWorld().getName() + "_" + chunk.getX() + "_" + chunk.getZ();
+    }
+
+    // ─── Statistics ─────────────────────────────────────────────────────
+
     public Map<String, Object> getStatistics() {
         Map<String, Object> stats = new HashMap<>();
         stats.put("total_mobs_removed", totalMobsRemoved.get());
         stats.put("protected_mobs_skipped", protectedMobsSkipped.get());
-        stats.put("chunks_tracked", chunkMobCounts.size());
-        stats.put("active_chunk_tasks", chunkTasks.size());
+        stats.put("chunks_tracked", cooldowns.size());
+        stats.put("active_chunk_tasks", activeChunks.size());
         return stats;
     }
-    
-    /**
-     * Resets all statistics.
-     */
+
     public void resetStatistics() {
         totalMobsRemoved.set(0);
         protectedMobsSkipped.set(0);
-        chunkMobCounts.clear();
-        chunkLastProcessed.clear();
     }
-    
-    /**
-     * Data class to hold chunk mob analysis results.
-     */
-    private static class ChunkMobData {
-        private final Chunk chunk;
-        private final List<LivingEntity> livingEntities;
-        private final List<Player> playersInChunk;
-        private final boolean hasBypassPermission;
-        
-        public ChunkMobData(Chunk chunk, List<LivingEntity> livingEntities, 
-                           List<Player> playersInChunk, boolean hasBypassPermission) {
-            this.chunk = chunk;
-            this.livingEntities = livingEntities;
-            this.playersInChunk = playersInChunk;
-            this.hasBypassPermission = hasBypassPermission;
+
+    // ─── Data holders ───────────────────────────────────────────────────
+
+    private static final class PlayerLimit {
+        private final boolean bypass;
+        private final int mobs;
+        private final long expiresAt;
+
+        PlayerLimit(boolean bypass, int mobs, long expiresAt) {
+            this.bypass = bypass;
+            this.mobs = mobs;
+            this.expiresAt = expiresAt;
         }
-        
-        public boolean needsProcessing() {
-            return !hasBypassPermission &&
-                   livingEntities.size() > ConfigManager.getMaxMobsPerChunk(chunk.getWorld());
+    }
+
+    /** One overcrowded chunk being brought back to its limit. Used by one thread at a time. */
+    private static final class Trim {
+        private final World world;
+        private final int chunkX;
+        private final int chunkZ;
+        private final String key;
+        private final List<Mob> victims;
+        private final int original;
+        private final int limit;
+        private final List<Player> players;
+        private final Tally tally;
+        private int next;
+        private int removed;
+
+        Trim(Chunk chunk, String key, List<Mob> victims, int original, int limit, List<Player> players, Tally tally) {
+            this.world = chunk.getWorld();
+            this.chunkX = chunk.getX();
+            this.chunkZ = chunk.getZ();
+            this.key = key;
+            this.victims = victims;
+            this.original = original;
+            this.limit = limit;
+            this.players = players;
+            this.tally = tally;
         }
-        
-        public Chunk getChunk() { return chunk; }
-        public List<LivingEntity> getLivingEntities() { return livingEntities; }
-        public List<Player> getPlayersInChunk() { return playersInChunk; }
-        public boolean hasBypassPermission() { return hasBypassPermission; }
-        public int getTotalMobs() { return livingEntities.size(); }
+    }
+
+    /** Adds up removals that finish on different ticks and threads, then reports once. */
+    private static final class Tally {
+        private final AtomicInteger open = new AtomicInteger(1);
+        private final AtomicInteger removed = new AtomicInteger();
+        private final IntConsumer onComplete;
+
+        Tally(IntConsumer onComplete) {
+            this.onComplete = onComplete;
+        }
+
+        void start() {
+            open.incrementAndGet();
+        }
+
+        void finish(int count) {
+            removed.addAndGet(count);
+            if (open.decrementAndGet() == 0 && onComplete != null) {
+                SchedulerWrapper.runTask(() -> onComplete.accept(removed.get()));
+            }
+        }
     }
 }

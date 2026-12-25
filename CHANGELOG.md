@@ -5,6 +5,19 @@ notes live in the `changelog2_*.md` files.
 
 ---
 
+## [2.8] - 2026-12-24
+
+- Works on Folia and on Minecraft 26.4.1.
+- New diagnosis, status and settings menu in plain words.
+- Automatic relief measures TPS and memory correctly, lowers the simulation distance and
+  restores everything afterwards.
+- Redstone clocks are paused instead of broken; ordinary circuits are left alone.
+- Limits for pistons, observers and TNT work. Farm animals and filled vehicles are never removed.
+- Files are updated automatically, with a backup. Mistakes are reported with their line.
+- Details: [changelog2_8.md](changelog2_8.md)
+
+---
+
 ## [2.7] - 2026-09-06
 
 ### Lag Diagnostics (new)

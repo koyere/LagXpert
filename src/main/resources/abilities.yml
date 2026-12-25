@@ -1,30 +1,30 @@
-# Ability Limiter Configuration
-# Prevent abuse of game mechanics that can cause lag or imbalance.
+# LagXpert - Elytra and Riptide
+# -----------------------------------------------------------------------------
+# Very fast players make the server load and generate chunks faster than it can.
+# With the default settings normal flight is never changed.
+# Players with lagxpert.bypass.abilities are not limited.
+# -----------------------------------------------------------------------------
 
 enabled: true
 
-# Elytra Settings
 elytra:
-  # Limit flight speed (blocks per tick multiplier)
-  # High speeds generate too many chunks too fast
-  speed-limit: 1.5
+  # Highest horizontal speed while gliding, in blocks per tick. 0 = no limit.
+  # For comparison: flying with rockets is about 1.7, a steep dive can reach 3.
+  speed-limit: 1.8
 
-  # Velocity multiplier applied when speed limit is exceeded
-  # 0.5 = slow to half speed, 0.0 = full stop
-  slowdown-factor: 0.5
+  # true  = only limit speed while the server is struggling
+  # false = always limit speed
+  only-when-lagging: true
 
-# Trident Settings
 trident:
-  # Cooldown between Riptide launches (milliseconds)
-  riptide-cooldown: 2000
+  # Time between two Riptide launches, in milliseconds. 0 = vanilla. During this time
+  # the player cannot use any trident; the item shows the usual cooldown.
+  riptide-cooldown: 0
 
-  # Disable Riptide entirely?
+  # Stop Riptide launches completely.
   disable-riptide: false
 
-  # Velocity reversal multiplier when on cooldown
-  # -0.5 = bounce back at half speed, 0.0 = full stop
-  riptide-reversal-factor: -0.5
-
-# World Settings
-disabled-worlds:
-  - "creative_world"
+# Worlds where nothing in this file applies, for example:
+# disabled-worlds:
+#   - "creative"
+disabled-worlds: []

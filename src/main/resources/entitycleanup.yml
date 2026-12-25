@@ -1,102 +1,73 @@
-# LagXpert - Entity Cleanup Configuration
+# LagXpert - Entity Cleanup
 # -----------------------------------------------------------------------------
-# This file configures the automatic entity cleanup task that removes
-# problematic entities to improve server performance.
+# Regularly removes entities that are broken, out of reach, or piled up.
 #
-# IMPORTANT: The entire Entity Cleanup module must first be enabled via
-# 'modules.entity-cleanup: true' in the main 'config.yml'.
-# Settings in this file only apply if that master module toggle is active.
+# Requires 'modules.entity-cleanup: true' in config.yml.
+# Apply changes with /lagxpert reload.
+#
+# Handled elsewhere: dropped items in itemcleaner.yml, boats and minecarts in
+# vehicles.yml, the mob limit in mobs.yml.
+#
+# Never removed, whatever you set here: players, vehicles, anything riding or
+# being ridden, NPCs, invulnerable entities, and entities on which another plugin
+# or a data pack stored data or a tag.
 # -----------------------------------------------------------------------------
 
 entity-cleanup:
-  # Interval (in server ticks) between each automatic cleanup run.
-  # 1 second = 20 ticks. For example, 6000 ticks = 5 minutes.
-  # WARNING: Setting this value too low (e.g., below 1200 ticks / 1 minute)
-  # can potentially impact server performance, especially on busy servers.
+  # Time between two cleanups. 20 ticks = 1 second, 6000 = 5 minutes.
+  # The minimum is 600.
   interval-ticks: 6000
 
-  # Initial delay (in server ticks) before the first automatic cleanup run
-  # occurs after the server starts or the plugin is enabled/reloaded.
+  # Time before the first cleanup after a start or reload.
   initial-delay-ticks: 6000
 
-  # Specify which worlds the entity cleanup should operate in.
-  # - To enable for all worlds, add "all" (lowercase) to the list.
-  # - To specify particular worlds, list their names exactly.
-  # Example for specific worlds:
-  # enabled-worlds:
-  #   - "world"
-  #   - "world_nether"
-  # Example for all worlds:
-  # enabled-worlds:
-  #   - "all"
-  # Default is "all". Listing specific world names instead means entity cleanup is
-  # SILENT in every world you do not list. LagXpert logs a summary on startup
-  # showing which worlds are covered and which are not, so a typo or a forgotten
-  # world is visible instead of silent.
+  # Worlds to clean. "all" = every world.
+  # If you list names instead, other worlds are not cleaned.
   enabled-worlds:
     - "all"
-    # - "world"
-    # - "world_nether"
-    # - "world_the_end"
 
-  # Cleanup target configuration
   cleanup-targets:
-    # Remove invalid/corrupted entities (entities with invalid data)
+    # Entities with an impossible position or stuck deep below the world.
     invalid-entities: true
 
-    # Remove duplicate entities in the same location
-    duplicate-entities: true
-
-    # Remove entities outside world borders
+    # Hostile and wild mobs, and stuck arrows, outside the world border.
+    # Animals, item frames and other player property are left there.
     out-of-bounds-entities: true
 
-    # Remove abandoned vehicles (boats, minecarts without passengers for extended time)
-    abandoned-vehicles: true
+    # Exact copies of a hostile or wild mob: same type, same age to the tick and
+    # same rotation. Mobs that merely stand together are not touched.
+    # Only needed if a plugin or a rollback duplicated mobs.
+    duplicate-entities: false
 
-    # Remove empty item frames (item frames without items)
+    # Item frames without an item. Players may use them as decoration.
     empty-item-frames: false
 
-    # Remove empty armor stands (armor stands without any equipment)
+    # Visible armor stands without any equipment. Players may use them as decoration.
     empty-armor-stands: false
 
-  # Advanced cleanup settings
   advanced:
-    # Maximum total entities allowed in a single chunk.
-    #
-    # The other cleanup rules above only remove entities that are individually
-    # defective. This ceiling handles the different problem of a chunk stuffed
-    # with thousands of perfectly valid entities: any excess above this number
-    # is trimmed during the cleanup cycle.
-    #
-    # Protected entities (named, tamed, leashed, ridden, persistent,
-    # plugin-created, villagers with trades, and the protected types listed
-    # above) are never removed, so a chunk legitimately full of protected
-    # entities is left alone.
-    #
-    # This value is scaled down automatically by the 'entities' sensitivity in
-    # config.yml -> adaptive-thresholds when the server is under load.
-    # Set to 0 to disable the per-chunk ceiling entirely.
+    # Entities of any kind allowed in one chunk, players not included.
+    # Above it, stuck arrows and then hostile and wild mobs are removed until the
+    # chunk fits. Everything else counts but stays; if that alone is above the
+    # limit, the console tells you where the chunk is.
+    # While the server is lagging, the real limit is temporarily lower.
+    # 0 = no limit.
     max-entities-per-chunk: 200
 
-    # Radius (in blocks) to check for duplicate entities
+    # Blocks between two copies for 'duplicate-entities'.
     duplicate-detection-radius: 1.0
 
-    # Time (in seconds) a vehicle must be abandoned before removal
-    abandoned-vehicle-timeout-seconds: 300
-
-    # Skip entities with custom names (usually important)
+    # Leave entities with a custom name alone.
     skip-named-entities: true
 
-    # Skip tamed animals
+    # Leave tamed animals alone.
     skip-tamed-animals: true
 
-    # Skip entities that are leashed
+    # Leave entities on a lead alone.
     skip-leashed-entities: true
 
-  # Exclusion lists
   exclusions:
-    # Entity types that should never be removed (even if they meet removal criteria)
-    # Use Bukkit EntityType names (e.g., VILLAGER, IRON_GOLEM, ENDER_DRAGON)
+    # Entity types that are never removed. Names: EntityType in the Bukkit docs.
     protected-entity-types:
       - "VILLAGER"
       - "IRON_GOLEM"
@@ -104,38 +75,30 @@ entity-cleanup:
       - "WITHER"
       - "PLAYER"
 
-    # Worlds where entity cleanup should never run (overrides enabled-worlds)
+    # Worlds that are never cleaned, even if listed above.
     blacklisted-worlds: []
 
   messages:
-    # Message broadcast when entity cleanup completes (if enabled)
+    # Chat message after a cleanup. Placeholder: {count}
     cleanup-complete: "&a[LagXpert] Entity cleanup completed. Removed &e{count}&a problematic entities."
 
-    # Whether to broadcast cleanup completion messages
+    # true = send that message to everyone.
     broadcast-completion: false
 
-    # Only broadcast if more than this number of entities were removed
+    # Only send it when at least this many entities were removed.
     broadcast-threshold: 10
 
-# Performance and safety settings
 performance:
-  # Maximum number of entities to process per cleanup cycle
-  # This prevents the cleanup from taking too long on servers with many entities
+  # Entities one cleanup may remove at most. The rest follows in the next one.
+  # The work is always spread over many ticks, so this is only a safety net.
   max-entities-per-cycle: 5000
 
-  # If true, entity cleanup will be spread across multiple ticks to reduce lag
-  spread-across-ticks: true
-
-  # Number of entities to process per tick when spreading is enabled
-  entities-per-tick: 100
-
-# Debug and monitoring
 debug:
-  # Log detailed information about entity cleanup operations
+  # Write one console line for every removed entity. Only for troubleshooting.
   detailed-logging: false
 
-  # Log statistics after each cleanup cycle
-  log-statistics: true
-
-  # Include entity locations in debug logs (can be verbose)
+  # Add the position to those lines.
   include-locations: false
+
+  # Write a one-line result to the console after a cleanup that removed something.
+  log-statistics: true

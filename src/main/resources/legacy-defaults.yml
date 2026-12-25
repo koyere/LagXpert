@@ -1,0 +1,1057 @@
+# Not a configuration file. Values shipped with earlier versions; the updater compares them
+# with the owner's files to know which settings were changed on purpose.
+v2_7:
+  abilities:
+    enabled: true
+    elytra:
+      speed-limit: 1.5
+      slowdown-factor: 0.5
+    trident:
+      riptide-cooldown: 2000
+      disable-riptide: false
+      riptide-reversal-factor: -0.5
+    disabled-worlds:
+    - creative_world
+  alerts:
+    show-limit-reached-alerts:
+      mobs: true
+      hoppers: true
+      chests: true
+      furnaces: true
+      blast_furnaces: true
+      smokers: true
+      barrels: true
+      droppers: true
+      dispensers: true
+      shulker_boxes: true
+      tnt: true
+      pistons: true
+      observers: true
+      redstone: true
+    show-near-limit-warnings:
+      mobs: true
+      hoppers: true
+      chests: true
+      furnaces: true
+      blast_furnaces: true
+      smokers: true
+      barrels: true
+      droppers: true
+      dispensers: true
+      shulker_boxes: true
+      tnt: true
+      pistons: true
+      observers: true
+    auto-chunk-scan-alerts:
+      send-overload-summary: true
+      trigger-individual-near-limit-warnings: true
+    alert-cooldown:
+      default-seconds: 15
+    global-rate-limit:
+      max-alerts-per-second: 10
+  chunks:
+    chunk-management:
+      auto-unload:
+        enabled: true
+        inactivity-threshold-minutes: 15
+        player-activity-radius: 8
+        min-chunks-per-world: 50
+        max-unloads-per-cycle: 20
+        unload-cycle-interval-ticks: 1200
+      preload:
+        enabled: true
+        preload-radius: 4
+        max-preloads-per-cycle: 10
+        preload-cycle-interval-ticks: 100
+        directional-preloading: true
+        min-movement-speed: 2.0
+      activity-tracking:
+        enabled: true
+        track-player-visits: true
+        track-block-changes: true
+        track-entity-changes: true
+        max-activity-age-hours: 24
+        cleanup-interval-ticks: 72000
+      border-chunks:
+        enabled: true
+        aggressive-border-unload: true
+        border-distance-chunks: 10
+        reduce-border-ticking: true
+      safeguards:
+        protect-important-blocks: true
+        important-blocks:
+        - SPAWNER
+        - BEACON
+        - CONDUIT
+        - END_PORTAL
+        - NETHER_PORTAL
+        - ENDER_CHEST
+        protect-active-redstone: true
+        protect-named-entities: true
+        protect-player-structures: true
+        structure-diversity-threshold: 20
+      world-settings:
+        enabled: false
+        default:
+          max-loaded-chunks: 1000
+          unload-threshold-minutes: 15
+          preload-enabled: true
+    statistics:
+      enabled: true
+      track:
+        chunk-operations: true
+        performance-impact: true
+        movement-patterns: true
+        memory-impact: true
+      cleanup:
+        max-age-days: 7
+        cleanup-interval-hours: 24
+    debug:
+      enabled: false
+      log-operations: false
+      log-activity: false
+      log-performance: false
+      include-coordinates: false
+    messages:
+      chunks-unloaded: '&7[ChunkManager] Unloaded &e{count}&7 inactive chunks to improve
+        performance.'
+      chunks-preloaded: '&7[ChunkManager] Preloaded &e{count}&7 chunks for player
+        &f{player}&7.'
+      broadcast-operations: false
+      broadcast-threshold: 10
+  config:
+    config-version: '2.7'
+    modules:
+      mobs: true
+      storage: true
+      redstone: true
+      alerts: true
+      auto-chunk-scan: true
+      item-cleaner: true
+      entity-cleanup: true
+      monitoring: true
+      chunk-management: true
+      auto-mob-removal: true
+      platform-detection: true
+      bedrock-compatibility: true
+      emergency-controller: true
+    debug: false
+    performance:
+      cache:
+        enabled: true
+        max-entries: 1000
+        expiry-seconds: 30
+      async:
+        enabled: true
+        max-concurrent-chunks: 10
+        operation-timeout-seconds: 30
+      redstone:
+        advanced-tracking: true
+        player-notifications: true
+        grace-period-seconds: 3
+    action-logger:
+      max-entries: 10000
+    adaptive-thresholds:
+      enabled: true
+      sensitivity:
+        mobs: 1.0
+        storage: 0.7
+        entities: 1.0
+        redstone: 1.0
+      minimum-multiplier: 0.25
+      health:
+        healthy-tps: 20.0
+        degraded-tps: 10.0
+        healthy-memory-percent: 50.0
+        degraded-memory-percent: 95.0
+    performance-history:
+      enabled: true
+      snapshot-interval-seconds: 300
+      max-history-days: 7
+    platform-detection:
+      auto-detect: true
+      force-bukkit-scheduler: false
+      debug-platform-info: false
+      folia:
+        use-region-scheduler: true
+        use-async-scheduler: true
+        optimize-chunk-operations: true
+    bedrock-compatibility:
+      enabled: true
+      auto-detect-players: true
+      cache-player-platform: true
+      gui:
+        optimize-for-bedrock: true
+        max-inventory-size: 36
+        simplify-item-data: true
+        fallback-to-chat: true
+        bedrock-safe-materials: true
+      integrations:
+        geyser: true
+        floodgate: true
+        auto-detect-plugins: true
+    smart-mob-management:
+      enabled: true
+      performance:
+        max-chunks-per-tick: 5
+        max-removals-per-chunk-per-tick: 10
+        chunk-cooldown-seconds: 30
+      priority:
+        farm-animals: 1
+        hostile-mobs: 2
+        neutral-mobs: 3
+        valuable-entities: 5
+        boss-entities: 10
+      debug:
+        log-removals: false
+        log-protections: false
+        log-performance: false
+  console-filter:
+    enabled: true
+    filters:
+    - .*moved too quickly!.*
+    - .*Unknown command.*
+    forward-to-admins: false
+    forward-permission: lagxpert.console.view-filtered
+  emergency-controller:
+    enabled: true
+    stability:
+      skip-when-no-players-online: true
+      escalation-confirmation-readings: 3
+      de-escalation-confirmation-readings: 5
+      min-state-duration-seconds: 10
+      min-players-for-emergency: 5
+      sustained-critical-escalate-seconds: 120
+    thresholds:
+      tps:
+        emergency: 10.0
+        critical: 15.0
+        warning: 18.0
+        recovery: 19.0
+      ram:
+        emergency: 95.0
+        critical: 90.0
+        warning: 85.0
+        recovery: 75.0
+    responses:
+      warning:
+        mob-cap-multiplier: 0.75
+        block-natural-spawns: false
+        force-item-cleanup: false
+        aggressive-chunk-unload: false
+        pause-chunk-preloader: true
+        disable-redstone-clocks: false
+        ai-distance-threshold: 48
+        broadcast-alert: false
+        unload-inactivity-minutes: 15
+        freeze-all-ai: false
+      critical:
+        mob-cap-multiplier: 0.5
+        block-natural-spawns: true
+        force-item-cleanup: true
+        aggressive-chunk-unload: true
+        unload-inactivity-minutes: 2
+        pause-chunk-preloader: true
+        disable-redstone-clocks: true
+        ai-distance-threshold: 32
+        broadcast-alert: true
+        freeze-all-ai: false
+      emergency:
+        mob-cap-multiplier: 0.25
+        block-natural-spawns: true
+        force-item-cleanup: true
+        aggressive-chunk-unload: true
+        unload-inactivity-minutes: 1
+        pause-chunk-preloader: true
+        disable-redstone-clocks: true
+        ai-distance-threshold: 16
+        broadcast-alert: true
+        freeze-all-ai: false
+        emergency-commands: []
+    actions:
+      forced-item-cleanup:
+        enabled: true
+        cooldown-seconds: 60
+      block-natural-spawns:
+        spawn-reasons:
+        - NATURAL
+        - SPAWNER
+        - CHUNK_GEN
+        - REINFORCEMENTS
+        - VILLAGE_INVASION
+        - VILLAGE_DEFENSE
+        - PATROL
+        - RAID
+        - SILVERFISH_BLOCK
+        - TRAP
+        - NETHER_PORTAL
+        - JOCKEY
+        - MOUNT
+        - LIGHTNING
+        - SLIME_SPLIT
+        - DROWNED
+        - INFECTION
+        - FROZEN
+        - SPELL
+        - ENDER_PEARL
+      ai-freeze:
+        enabled: true
+    recovery:
+      auto-de-escalate: true
+      broadcast-recovery: true
+    manual:
+      allow-force-normal: true
+      force-normal-permission: lagxpert.admin.emergency
+  entitycleanup:
+    entity-cleanup:
+      interval-ticks: 6000
+      initial-delay-ticks: 6000
+      enabled-worlds:
+      - all
+      cleanup-targets:
+        invalid-entities: true
+        duplicate-entities: true
+        out-of-bounds-entities: true
+        abandoned-vehicles: true
+        empty-item-frames: false
+        empty-armor-stands: false
+      advanced:
+        max-entities-per-chunk: 200
+        duplicate-detection-radius: 1.0
+        abandoned-vehicle-timeout-seconds: 300
+        skip-named-entities: true
+        skip-tamed-animals: true
+        skip-leashed-entities: true
+      exclusions:
+        protected-entity-types:
+        - VILLAGER
+        - IRON_GOLEM
+        - ENDER_DRAGON
+        - WITHER
+        - PLAYER
+        blacklisted-worlds: []
+      messages:
+        cleanup-complete: '&a[LagXpert] Entity cleanup completed. Removed &e{count}&a
+          problematic entities.'
+        broadcast-completion: false
+        broadcast-threshold: 10
+    performance:
+      max-entities-per-cycle: 5000
+      spread-across-ticks: true
+      entities-per-tick: 100
+    debug:
+      detailed-logging: false
+      log-statistics: true
+      include-locations: false
+  explosions:
+    enabled: true
+    settings:
+      prevent-chain-reaction: true
+      max-primed-tnt-per-chunk: 20
+      disable-explosion-drops: false
+      drop-chance: 0.3
+    radius-limits:
+      tnt: 4.0
+      creeper: 3.0
+      crystal: 6.0
+      fireball: 1.0
+      wither: 7.0
+      other: 4.0
+    disabled-worlds:
+    - creative_world
+  itemcleaner:
+    item-cleaner:
+      interval-ticks: 6000
+      initial-delay-ticks: 6000
+      enabled-worlds:
+      - all
+      excluded-items: []
+      broken-block-tracking:
+        enabled: true
+        default-grace-period-seconds: 180
+        custom-grace-periods:
+          DIAMOND_ORE: 300
+          EMERALD_ORE: 300
+          ANCIENT_DEBRIS: 300
+          GOLD_ORE: 240
+          IRON_ORE: 240
+          COAL_ORE: 240
+          CHEST: 600
+          TRAPPED_CHEST: 600
+          BARREL: 600
+          SPAWNER: 900
+      warning:
+        enabled: true
+        time-seconds: 10
+      messages:
+        warning: '&e[LagXpert] &7Ground items will be cleared in &c{seconds}&7 seconds!'
+        cleaned: '&a[LagXpert] &fCleared &e{count}&f ground item(s).'
+    abyss:
+      enabled: true
+      retention-seconds: 120
+      max-items-per-player: 30
+      messages:
+        recover: '&aYou recovered &f{count} &aitem(s) from the abyss.'
+        empty: '&7You have no items to recover from the abyss.'
+        recover-fail-full-inv: '&cYour inventory was full! Some recovered items may
+          have been dropped on the ground.'
+  messages:
+    prefix: '&7[&bLagXpert&7] '
+    delivery:
+      default-method: chat
+      restrictions:
+        method: actionbar
+        cooldown: 5
+    general:
+      no-permission: '&cYou don''t have permission to use this command.'
+      players-only: '&cThis command can only be used by players.'
+      invalid-command: '&cUnknown subcommand. Use &e/lagxpert help &cfor available
+        commands.'
+      unknown-subcommand: '&cUnknown subcommand: &e{subcommand}&c. Use &e/lagxpertgui
+        help &cfor available commands.'
+      command-not-implemented: '&eThis feature is not yet implemented.'
+      config-reloaded: '&aLagXpert configuration has been reloaded successfully!'
+      config-reloaded-partial: '&eConfiguration reloaded, but &c{count} &esubsystem(s)
+        failed: &f{subsystems}&e. Check the console.'
+      error-occurred: '&cAn error occurred. Please check the console.'
+    help:
+      inspect: ' &e/lagxpert inspect <x> <z> [world] &8- &7Inspect a specific chunk.'
+      chunkstatus: ' &e/chunkstatus &8- &7Show info about your current chunk.'
+      abyss: ' &e/abyss &8- &7Recover recently cleared items.'
+      reload: ' &e/lagxpert reload &8- &7Reload all configuration files.'
+      clearitems: ' &e/clearitems [all|world] &8- &7Manually clear dropped items.'
+      optimize: ' &e/lagxpert optimize &8- &7Run full optimization pass.'
+      status: ' &e/lagxpert status &8- &7Show performance dashboard.'
+      emergency: ' &e/lagxpert emergency [status|force-normal] &8- &7Emergency controls.'
+      profile: ' &e/lagxpert profile [list|<name>|revert] &8- &7Apply an optimization
+        profile.'
+      diagnose: ' &e/lagxpert diagnose &8- &7Find what is causing lag and where.'
+    profile:
+      header: '&b&lOptimization Profiles'
+      none-active: '&7Active profile: &fnone &8(using your own configuration)'
+      active: '&7Active profile: &a{profile} &8(applied by {by}, {age} ago)'
+      list-entry: '{marker}&f{profile} &8- &7{description}'
+      usage: '&7Apply with &e/lagxpert profile <name>&7, undo with &e/lagxpert profile
+        revert'
+      unknown: '&cUnknown profile ''&e{profile}&c''. Available: &f{available}'
+      auto-revert-notice: '&7This profile will auto-revert in &e{minutes} &7minute(s)
+        unless re-applied.'
+      unknown-keys: '&eNote: &7some keys in this profile were not recognised and were
+        ignored: &f{keys}'
+    diagnostics:
+      scanning: '&7Scanning loaded chunks to find what is causing lag...'
+      scan-in-progress: '&eA diagnostics scan is already running. Try again in a moment.'
+      gui-unavailable: '&eYour client could not open the diagnostics screen. Showing
+        the text report instead.'
+      world-unavailable: '&cThat world is no longer loaded.'
+      teleported: '&aTeleported to &f{world} &7at &f{x}, {y}, {z}&a.'
+      no-report: '&7No diagnostics data yet. Run &e/lagxpert diagnose &7first.'
+      gui:
+        state:
+          title: '{color}&lServer State: {state}'
+          lore:
+          - '&7How LagXpert currently classifies'
+          - '&7overall server health.'
+          - ''
+          - '&7Emergency AI freeze: {ai_freeze}'
+          - '&7Blocking natural spawns: {block_spawns}'
+        tps:
+          title: '{color}&lTPS: {tps}'
+          lore:
+          - '&7Ticks per second, target 20.00.'
+          - ''
+          - '&71 min:  &f{tps_1m}'
+          - '&75 min:  &f{tps_5m}'
+          - '&715 min: &f{tps_15m}'
+          - ''
+          - '&7Avg tick: &f{avg_tick}'
+        memory:
+          title: '{color}&lMemory: {percent}'
+          lore:
+          - '&7Heap usage. Above 90% garbage'
+          - '&7collection alone can cause lag.'
+          - ''
+          - '&7Used: &f{used} MB'
+          - '&7Max:  &f{max} MB'
+        entities:
+          title: '&e&lEntities: {count}'
+        diagnosis:
+          title: '&b&lDiagnosis'
+        limits:
+          title: '{color}&lActive Limits'
+          lore:
+          - '&7Limits currently being enforced,'
+          - '&7as a percentage of your config.'
+          - ''
+          - '&7Health factor: &f{health}'
+          - '&7Mobs: &f{mobs} &8| &7Storage: &f{storage}'
+          - '&7Entities: &f{entities} &8| &7Redstone: &f{redstone}'
+          - ''
+          - '{summary}'
+        hotspots:
+          title: '{color}&lProblem Chunks: {count}'
+          hint: '&eClick to see exactly where they are'
+          none: '&7Nothing to investigate.'
+          lore:
+          - '&7Chunks ranked by how much'
+          - '&7pressure they are creating.'
+          - ''
+          - '{hint}'
+        actions:
+          title: '&6&lCorrective Actions'
+          lore:
+          - '&7What LagXpert has actually done,'
+          - '&7with timestamps.'
+          - ''
+          - '&7Logged total: &f{total}'
+          - '&7Last hour: &f{recent}'
+          - ''
+          - '&eClick to view the audit trail'
+        trends:
+          title: '&d&lHistory & Trends'
+          lore:
+          - '&7Long-term patterns: worst hour'
+          - '&7of the day, peak players, growth.'
+          - ''
+          - '&7Snapshots stored: &f{snapshots}'
+          - ''
+          - '&eClick to view trends'
+        back:
+          title: '&eBack'
+          lore:
+          - '&7Return to the previous screen'
+        close:
+          title: '&cClose'
+          lore:
+          - '&7Close this interface'
+        prev:
+          title: '&ePrevious Page'
+          lore:
+          - '&7Show the previous page'
+        next:
+          title: '&eNext Page'
+          lore:
+          - '&7Show the next page'
+        refresh:
+          title: '&aRefresh'
+          age: '&7This data is &f{age} &7old.'
+          lore:
+          - '&7Run a fresh scan of all loaded chunks.'
+    status:
+      header: '&b&lLagXpert Status Dashboard'
+      separator: '&8&m------------------------------------------'
+      server-state: '&7Server State: {state_color}{state}'
+      tps: '&7TPS: {tps_color}{tps} &7/ 20.00'
+      memory: '&7Memory: {mem_color}{percent}% &7({used}MB / {max}MB)'
+      profile: '&7Active profile: &f{profile}'
+      limits-header: '&eLimits currently enforced:'
+      limits-health: '  &7Health factor: &f{health}'
+      limits-values: '  &7Mobs &f{mobs} &8| &7Storage &f{storage} &8| &7Entities &f{entities}
+        &8| &7Redstone &f{redstone}'
+      limits-throttling: '  &eLimits are being tightened because of current server
+        load.'
+      limits-normal: '  &aRunning at full configured limits.'
+      emergency-header: '&eEmergency responses:'
+      emergency-values: '  &7Block spawns &f{spawns} &8| &7AI frozen &f{ai} &8| &7Preloader
+        &f{preloader} &8| &7Clocks &f{redstone}'
+      actions-header: '&eRecent actions:'
+      actions-none: '  &7No corrective actions recorded yet.'
+      actions-entry: '  &7• &f{type} &7({count}) &8{age} ago'
+      trends-header: '&ePerformance trends:'
+      trends-summary: '  &7Snapshots: &f{snapshots} &8| &7Peak players: &f{peak_players}'
+      trends-peak-hour: '  &7Worst hour: &f{hour}:00 &7(avg TPS &f{tps}&7)'
+      trends-entities: '  &7Entity trend: &f{direction} &7({change}/hr)'
+      hint: '&7Run &e/lagxpert diagnose &7to see which chunks are responsible.'
+    inspect:
+      usage: '&eUsage: /lagxpert inspect <x> <z> [optional_world_name]'
+      invalid-coords: '&cInvalid coordinates. X and Z must be numbers.'
+      world-not-found: '&cWorld ''{world_name}'' not found.'
+      chunk-not-loaded: '&cChunk [{chunk_x},{chunk_z}] in ''{world_name}'' is not
+        loaded.'
+      header: '&6Inspecting Chunk &e[{chunk_x},{chunk_z}] &6in world &e{world_name}'
+      line:
+        entities: '&7Living Entities: &e{entities}'
+        hoppers: '&7Hoppers: &e{hoppers}'
+        chests: '&7Chests (Chests/Trapped): &e{chests}'
+        furnaces: '&7Furnaces (Furnace/Blast/Smoker): &e{furnaces}'
+        shulker_boxes: '&7Shulker Boxes: &e{shulker_boxes}'
+        barrels: '&7Barrels: &e{barrels}'
+        dispensers_droppers: '&7Dispensers/Droppers: &e{dispensers_droppers}'
+    clearitems:
+      world-not-found: '&cWorld ''{world}'' not found.'
+      removed-sender: '&aYou have cleared &e{count} &aitem(s) from &f{world_or_all}&a.'
+      broadcast: '&7[&cItemClear&7] &e{player} &7cleared &c{count} &7item(s) from
+        &f{world_or_all}&7.'
+      usage: '&cInvalid command. Usage: &e/clearitems [all | <world_name>]'
+    gui:
+      opened: '&aConfiguration GUI opened successfully!'
+      closed: '&7Configuration GUI closed.'
+      already-open: '&cYou already have a GUI open. Close it first before opening
+        another.'
+      server-busy: '&cThe server is currently busy. Too many GUI sessions are active.
+        Please try again later.'
+      session-expired: '&cYour GUI session has expired due to inactivity.'
+      system-not-initialized: '&cThe GUI system is not properly initialized. Please
+        contact an administrator.'
+      no-gui-open: '&cYou don''t have any GUI open to close.'
+      feature-coming-soon: '&eThis feature is coming soon! Stay tuned for updates.'
+      pending-change: '&ePending change: &f{setting} &e→ &a{value}&e. Use Save & Close
+        to apply.'
+      module-toggled: '&e{module} module &f{status}&e. Use Save & Close to apply changes.'
+      changes-saved: '&aSuccessfully saved &e{count} &aconfiguration change(s)!'
+      no-changes: '&7No pending changes to save.'
+      reload-success: '&aGUI system configurations reloaded successfully!'
+      reload-failed: '&cFailed to reload GUI system configurations. Check console
+        for errors.'
+    limits:
+      mobs:
+        full: '&cMob limit reached in this chunk!'
+        short: '&cMob limit reached!'
+      hopper:
+        full: '&cHopper limit reached in this chunk!'
+        short: '&cHopper limit reached!'
+      chest:
+        full: '&cChest limit reached in this chunk!'
+        short: '&cChest limit reached!'
+      furnace:
+        full: '&cFurnace limit reached in this chunk!'
+        short: '&cFurnace limit reached!'
+      blast_furnace:
+        full: '&cBlast furnace limit reached in this chunk!'
+        short: '&cBlast furnace limit reached!'
+      smoker:
+        full: '&cSmoker limit reached in this chunk!'
+        short: '&cSmoker limit reached!'
+      barrel:
+        full: '&cBarrel limit reached in this chunk!'
+        short: '&cBarrel limit reached!'
+      dropper:
+        full: '&cDropper limit reached in this chunk!'
+        short: '&cDropper limit reached!'
+      dispenser:
+        full: '&cDispenser limit reached in this chunk!'
+        short: '&cDispenser limit reached!'
+      shulker_box:
+        full: '&cShulker box limit reached in this chunk!'
+        short: '&cShulker box limit reached!'
+      tnt:
+        full: '&cTNT limit reached in this chunk!'
+        short: '&cTNT limit reached!'
+      piston:
+        full: '&cPiston limit reached in this chunk!'
+        short: '&cPiston limit reached!'
+      observer:
+        full: '&cObserver limit reached in this chunk!'
+        short: '&cObserver limit reached!'
+      redstone:
+        full: '&cRedstone component forcibly disabled (lag prevention).'
+        short: '&cRedstone disabled (lag prevention)'
+      near-limit:
+        full: '&e[!] Warning: Chunk is nearing its limit for &f{type}&e (&f{used}&7/&f{max}&e).'
+        short: '&e{type} near limit: &f{used}&7/&f{max}'
+    alerts:
+      chunk-scan:
+        overloaded-summary: '&cChunk [{chunk_x},{chunk_z}] in ''{world}'' is overloaded:
+          &e{details} &7(go to &f{block_x}, {block_z}&7 - inspect with &f/lagxpert
+          inspect {chunk_x} {chunk_z} {world}&7)'
+      messages:
+        tps-critical: '&c[CRITICAL] &fServer TPS is critically low: &c{tps}&f/20.00!
+          Immediate attention required!'
+        tps-warning: '&e[WARNING] &fServer TPS is below normal: &e{tps}&f/20.00. Performance
+          degraded.'
+        tps-recovery: '&a[RECOVERY] &fServer TPS has recovered: &a{tps}&f/20.00. Performance
+          restored.'
+        memory-critical: '&c[CRITICAL] &fMemory usage is critically high: &c{usage}%&f!
+          Server may crash soon!'
+        memory-warning: '&e[WARNING] &fMemory usage is high: &e{usage}%&f. Consider
+          restarting or optimizing.'
+        memory-recovery: '&a[RECOVERY] &fMemory usage has returned to normal: &a{usage}%&f.'
+        lag-spike: '&c[LAG SPIKE] &fDetected lag spike: &c{tick_time}ms&f tick duration'
+        emergency-controller:
+          warning-activated: '&e[LagXpert] &7Server performance is degrading. &eLight
+            optimizations active.'
+          critical-activated: '&c[LagXpert] &7Critical performance detected! &cEmergency
+            optimizations active.'
+          emergency-activated: '&4[LagXpert] &7Severe performance crisis! &4Extreme
+            measures in effect.'
+          recovery-activated: '&a[LagXpert] &7Server performance has recovered. &aAll
+            restrictions lifted.'
+          force-normal: '&a[LagXpert] &7Emergency state manually cleared by administrator.'
+    translations:
+      mobs: Mobs
+      hoppers: Hoppers
+      chests: Chests
+      trapped_chests: Trapped Chests
+      furnaces: Furnaces
+      blast_furnaces: Blast Furnaces
+      smokers: Smokers
+      shulker_boxes: Shulker Boxes
+      droppers: Droppers
+      dispensers: Dispensers
+      barrels: Barrels
+      observers: Observers
+      pistons: Pistons
+      tnt: TNT
+    chunkstatus:
+      header: '&8&m--------------------------------------------------'
+      title: '&b&lChunk Status &8| &7Chunk &e[{chunk_x}, {chunk_z}]&7 ({world})'
+      line-mobs: '&f• &a{name}: &e{count}'
+      line-hoppers: '&f• &a{name}: &e{count}'
+      line-chests: '&f• &a{name}: &e{count}'
+      line-furnaces: '&f• &a{name}: &e{count}'
+      line-blast_furnaces: '&f• &a{name}: &e{count}'
+      line-smokers: '&f• &a{name}: &e{count}'
+      line-shulker_boxes: '&f• &a{name}: &e{count}'
+      line-droppers: '&f• &a{name}: &e{count}'
+      line-dispensers: '&f• &a{name}: &e{count}'
+      line-barrels: '&f• &a{name}: &e{count}'
+      line-observers: '&f• &a{name}: &e{count}'
+      line-pistons: '&f• &a{name}: &e{count}'
+      line-tnt: '&f• &a{name}: &e{count}'
+      footer: '&8&m--------------------------------------------------'
+    chunkload:
+      use-chunkstatus-command: '&ePlease use the standalone command: &b/chunkstatus
+        &eto view chunk information.'
+  mobs:
+    limits:
+      mobs-per-chunk: 40
+    smart-management:
+      enabled: true
+      scan-interval-ticks: 200
+      max-mobs-per-tick-removal: 10
+      chunk-processing-cooldown-seconds: 30
+      protection:
+        named-mobs: true
+        tamed-animals: true
+        leashed-entities: true
+        equipped-mobs: true
+        plugin-entities: true
+        villagers-with-trades: true
+      protected-types:
+      - WITHER
+      - ENDER_DRAGON
+      - VILLAGER
+      - IRON_GOLEM
+      - SNOW_GOLEM
+      - SHULKER
+      notifications:
+        enabled: true
+        message: '&e[LagXpert] &7Removed &c{removed} &7excess mobs from this chunk.
+          &8({original} → {remaining}, limit: {limit})'
+        permission: lagxpert.notifications.mob-removal
+      enabled-worlds:
+      - all
+    ai-optimizer:
+      enabled: true
+      disable-ai-types:
+      - SQUID
+      - BAT
+      - COD
+      - SALMON
+      - TROPICAL_FISH
+      disable-ai-worlds: []
+      distance-optimization:
+        enabled: true
+        distance-threshold: 64
+      check-enclosed: false
+  monitoring:
+    monitoring:
+      tps:
+        enabled: true
+        update-interval-ticks: 20
+        calculation-windows:
+          short-term: 60
+          medium-term: 300
+          long-term: 900
+        alert-thresholds:
+          critical: 15.0
+          warning: 18.0
+          good: 19.5
+        history:
+          enabled: true
+          max-records: 8640
+          snapshot-interval-seconds: 10
+          auto-cleanup: true
+      memory:
+        enabled: true
+        alert-thresholds:
+          critical: 95.0
+          warning: 85.0
+          good: 70.0
+        update-interval-seconds: 30
+        gc-monitoring: true
+      chunks:
+        enabled: true
+        track-events: true
+        max-loaded-chunks-warning: 5000
+        loading-rate-monitoring: true
+        loading-rate-threshold: 100
+      lag-detection:
+        enabled: true
+        tick-threshold-ms: 100
+        consecutive-spikes-threshold: 3
+        max-tracked-spikes: 100
+        auto-analyze: true
+        auto-mute-after-alerts: 5
+    alerts:
+      enabled: true
+      delivery:
+        console: true
+        players: true
+        player-permission: lagxpert.monitoring.alerts
+        skip-when-no-players-online: true
+      cooldown:
+        tps-alerts: 60
+        memory-alerts: 120
+        lag-spike-alerts: 30
+      messages:
+        tps-critical: '&c[Performance Alert] &fCritical TPS detected: &e{tps}&f. Server
+          performance severely degraded!'
+        tps-warning: '&e[Performance Alert] &fLow TPS detected: &e{tps}&f. Server
+          experiencing lag.'
+        tps-recovery: '&a[Performance Alert] &fTPS recovered: &e{tps}&f. Server performance
+          normalized.'
+        memory-critical: '&c[Performance Alert] &fCritical memory usage: &e{usage}%&f.
+          Server may run out of memory!'
+        memory-warning: '&e[Performance Alert] &fHigh memory usage: &e{usage}%&f.
+          Consider restarting server.'
+        memory-recovery: '&a[Performance Alert] &fMemory usage normalized: &e{usage}%&f.'
+        lag-spike: '&c[Performance Alert] &fLag spike detected! Duration: &e{duration}ms&f.
+          Tick time: &e{tick_time}ms&f.'
+    analytics:
+      enabled: true
+      reports:
+        daily-reports: true
+        daily-report-time: 06:00
+        weekly-summaries: true
+        weekly-summary-day: SUNDAY
+      export:
+        enabled: false
+        format: JSON
+        auto-export-interval-hours: 0
+        max-file-size-mb: 10
+    debug:
+      detailed-logging: false
+      log-tps-calculations: false
+      log-memory-details: false
+      include-stack-traces: false
+      log-monitoring-performance: false
+  profiles:
+    profiles:
+      relaxed:
+        description: Relaxed limits for small servers
+        limits:
+          mobs-per-chunk: 50
+          hoppers-per-chunk: 12
+          chests-per-chunk: 30
+        item-cleaner:
+          interval-ticks: 18000
+        chunks:
+          unload-inactivity-minutes: 30
+          preload-radius: 5
+        mobs:
+          ai-optimizer-enabled: true
+          ai-distance-threshold: 64
+        entity-cleanup:
+          max-entities-per-chunk: 300
+      balanced:
+        description: Balanced optimization for medium servers
+        limits:
+          mobs-per-chunk: 40
+          hoppers-per-chunk: 8
+          chests-per-chunk: 20
+        item-cleaner:
+          interval-ticks: 6000
+        chunks:
+          unload-inactivity-minutes: 15
+          preload-radius: 4
+        mobs:
+          ai-optimizer-enabled: true
+          ai-distance-threshold: 64
+        entity-cleanup:
+          max-entities-per-chunk: 200
+      aggressive:
+        description: Aggressive optimization for large servers or weak hardware
+        limits:
+          mobs-per-chunk: 25
+          hoppers-per-chunk: 5
+          chests-per-chunk: 12
+          tnt-per-chunk: 3
+        item-cleaner:
+          interval-ticks: 3000
+        chunks:
+          unload-inactivity-minutes: 5
+          preload-radius: 2
+        mobs:
+          ai-optimizer-enabled: true
+          ai-distance-threshold: 48
+        adaptive-thresholds:
+          enabled: true
+        entity-cleanup:
+          max-entities-per-chunk: 120
+      performance:
+        description: Maximum performance - use during events or heavy load
+        limits:
+          mobs-per-chunk: 15
+          hoppers-per-chunk: 3
+          chests-per-chunk: 8
+          tnt-per-chunk: 0
+        item-cleaner:
+          interval-ticks: 1200
+        chunks:
+          unload-inactivity-minutes: 2
+          preload-radius: 0
+        mobs:
+          ai-optimizer-enabled: true
+          ai-distance-threshold: 32
+        adaptive-thresholds:
+          enabled: true
+        redstone:
+          active-ticks: 40
+          clock-max-duration-ms: 2000
+          clock-grace-period-ms: 3000
+        entity-cleanup:
+          max-entities-per-chunk: 80
+    safety:
+      auto-revert-minutes: 10
+      permission: lagxpert.admin.profile
+  redstone:
+    control:
+      redstone-active-ticks: 100
+    circuit-tracker:
+      detection:
+        nearby-repeater-radius: 3
+        complex-pattern-radius-xz: 2
+        complex-pattern-radius-y: 1
+        complex-pattern-threshold: 5
+      pulses:
+        measurement-window-ms: 10000
+        max-pulses-per-window: 200
+      max-duration:
+        clock-circuit: 5000
+        continuous-circuit: 300000
+        complex-circuit: 600000
+        pulse-circuit: 60000
+        unknown-circuit: 180000
+      grace-periods:
+        clock-circuit: 10000
+        continuous-circuit: 30000
+        complex-circuit: 60000
+        unknown-circuit: 20000
+      shutdown:
+        flood-fill-enabled: true
+        max-circuit-size: 200
+        max-breaks-per-shutdown: 50
+        escalate-threshold: 3
+      cleanup:
+        inactivity-timeout-ms: 60000
+        interval-ticks: 1200
+  storage:
+    limits:
+      chests-per-chunk: 20
+      hoppers-per-chunk: 8
+      furnaces-per-chunk: 10
+      blast_furnaces-per-chunk: 6
+      smokers-per-chunk: 6
+      barrels-per-chunk: 10
+      shulker_boxes-per-chunk: 5
+      droppers-per-chunk: 10
+      dispensers-per-chunk: 10
+      observers-per-chunk: 10
+      pistons-per-chunk: 12
+      tnt-per-chunk: 6
+  task:
+    task:
+      scan-interval-ticks: 600
+  vehicles:
+    enabled: true
+    limits:
+      minecarts:
+        per-chunk: 8
+      boats:
+        per-chunk: 5
+    cleanup:
+      remove-abandoned-vehicles: true
+      abandoned-timeout-seconds: 300
+      max-removals-per-cycle: 50
+      initial-delay-ticks: 600
+      interval-ticks: 6000
+      player-nearby-radius: 16
+    optimization:
+      disable-physics-for-empty: true
+      reduce-collision-checks: true
+    disabled-worlds:
+    - creative_plot_world
+v2_6:
+  abilities:
+    elytra:
+      action: rubberband
+      check-interval: 10
+  config:
+    config-version: '2.5'
+  entitycleanup:
+    entity-cleanup:
+      enabled-worlds:
+      - world
+      - world_nether
+      - world_the_end
+  itemcleaner:
+    item-cleaner:
+      enabled-worlds:
+      - world
+      - world_nether
+      - world_the_end
+  messages:
+    chunkstatus:
+      info: '&aChunk Information: Mobs: {entities}, Hoppers: {hoppers}...'
+      limit-warning: '&cThis chunk is overloaded! Consider reducing entities or blocks.'
+    alerts:
+      chunk-scan:
+        overloaded-summary: '&cChunk [{chunk_x},{chunk_z}] in world ''{world}'' is
+          overloaded: &e{details}'
+      messages:
+        lagshield:
+          activated: '&c[LagShield] &7Performance Critical! &cTurning on emergency
+            protections.'
+          deactivated: '&a[LagShield] &7Performance Stabilized. &aRestoring normal
+            operations.'
+  vehicles:
+    limits:
+      minecarts:
+        check-radius: 4
+    cleanup:
+      remove-abandoned-loot-carts: true
+      remove-empty-vehicles: true
+      empty-timeout-seconds: 300
+worlds:
+  nether:
+    limits:
+      mobs-per-chunk: 25
+      hoppers-per-chunk: 6
+      tnt-per-chunk: 1
+    entity-cleanup:
+      cleanup-targets:
+        abandoned-vehicles: true
+      advanced:
+        max-entities-per-chunk: 150
+    monitoring:
+      tps:
+        alert-thresholds:
+          warning: 17.0
+          critical: 14.0
+  the_end:
+    limits:
+      mobs-per-chunk: 20
+      hoppers-per-chunk: 4
+      chests-per-chunk: 10
+    chunk-management:
+      preload:
+        enabled: false
+    item-cleaner:
+      warning:
+        enabled: false
+    monitoring:
+      tps:
+        alert-thresholds:
+          warning: 18.5
+          critical: 16.0

@@ -1,32 +1,32 @@
 package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
+import me.koyere.lagxpert.config.YamlFiles;
 import me.koyere.lagxpert.monitoring.TPSMonitor;
-import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
+import me.koyere.lagxpert.utils.ServerCompat;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 
-import java.io.File;
-import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.bukkit.configuration.file.FileConfiguration;
 
 /**
- * Performance History — collects periodic snapshots of server metrics and
- * provides trend analysis for proactive optimization.
+ * Long-term history: one snapshot of the server's key figures every few minutes,
+ * kept for several days so trends and the worst hours of the day become visible.
  *
- * Stores up to 7 days of 5-minute snapshots in a circular buffer.
- * Provides queries for average TPS by hour, peak player counts,
- * and world-specific entity growth trends.
- *
- * Data is persisted to plugins/LagXpert/performance-history.dat on shutdown
- * and loaded on startup for continuity across restarts.
+ * Stored in performance-history.dat, written every hour and at shutdown so a crash
+ * loses little.
  */
 public class PerformanceHistory {
 
@@ -34,6 +34,8 @@ public class PerformanceHistory {
 
     /** Floor for the snapshot interval; anything shorter is pointless overhead. */
     private static final long MIN_SNAPSHOT_INTERVAL_MS = 60_000L;
+
+    private static final long SAVE_INTERVAL_MS = 3_600_000L;
 
     /** Absolute cap on retained snapshots, protecting memory from a huge config value. */
     private static final int ABSOLUTE_MAX_SNAPSHOTS = 20_000;
@@ -57,6 +59,9 @@ public class PerformanceHistory {
      * Also previously ignored.
      */
     private int maxHistoryDays = 7;
+
+    /** Snapshots added since the file was last written. */
+    private int unsavedSnapshots = 0;
 
     /** Derived from the interval and retention window rather than hardcoded. */
     private int maxSnapshots = 2016;
@@ -149,15 +154,7 @@ public class PerformanceHistory {
      * {@code /lagxpert reload} can refresh them without a restart.
      */
     public void loadConfig() {
-        java.io.File configFile = new java.io.File(
-                LagXpert.getInstance().getDataFolder(), "config.yml");
-        if (!configFile.exists()) {
-            recalculateCapacity();
-            return;
-        }
-
-        org.bukkit.configuration.file.FileConfiguration config =
-                org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(configFile);
+        FileConfiguration config = YamlFiles.load("config.yml");
 
         this.enabled = config.getBoolean("performance-history.enabled", true);
 
@@ -165,7 +162,7 @@ public class PerformanceHistory {
         long requestedIntervalMs = intervalSeconds * 1000L;
         if (requestedIntervalMs < MIN_SNAPSHOT_INTERVAL_MS) {
             LagXpert.getInstance().getLogger().warning(
-                    "[PerformanceHistory] snapshot-interval-seconds is " + intervalSeconds +
+                    "snapshot-interval-seconds is " + intervalSeconds +
                             "s, which is below the 60s minimum. Using 60s.");
             requestedIntervalMs = MIN_SNAPSHOT_INTERVAL_MS;
         }
@@ -221,13 +218,8 @@ public class PerformanceHistory {
         if (now - lastSnapshotTime < snapshotIntervalMs) return;
         lastSnapshotTime = now;
 
-        int totalChunks = 0;
-        java.util.List<World> worlds = Bukkit.getWorlds();
-        for (World world : worlds) {
-            totalChunks += world.getLoadedChunks().length;
-        }
-
-        final int chunkCount = totalChunks;
+        List<World> worlds = Bukkit.getWorlds();
+        int chunkCount = ServerCompat.getTotalLoadedChunks();
 
         // Entity counting walks loaded chunks under region dispatch rather than
         // calling world.getEntities(), which reaches across region boundaries and
@@ -243,7 +235,7 @@ public class PerformanceHistory {
         ServerSnapshot snapshot = new ServerSnapshot(
                 timestamp,
                 TPSMonitor.getShortTermTPS(),
-                getMemoryPercent(),
+                ServerCompat.getHeapUsagePercent(),
                 totalChunks,
                 totalEntities,
                 Bukkit.getOnlinePlayers().size(),
@@ -255,14 +247,12 @@ public class PerformanceHistory {
             while (snapshots.size() > maxSnapshots) {
                 snapshots.removeFirst();
             }
+            unsavedSnapshots++;
+            if (unsavedSnapshots * snapshotIntervalMs < SAVE_INTERVAL_MS) {
+                return;
+            }
         }
-    }
-
-    private double getMemoryPercent() {
-        long max = Runtime.getRuntime().maxMemory();
-        if (max <= 0) return 0;
-        long used = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
-        return (double) used / max * 100.0;
+        SchedulerWrapper.runTaskAsynchronously(this::saveToDisk);
     }
 
     /**
@@ -386,63 +376,75 @@ public class PerformanceHistory {
         }
     }
 
-    /**
-     * Persists snapshots to disk as CSV.
-     */
-    public void saveToDisk() {
-        File file = new File(LagXpert.getInstance().getDataFolder(), "performance-history.dat");
-        try (FileWriter writer = new FileWriter(file)) {
-            writer.write("timestamp,tps,memory,chunks,entities,players,state\n");
-            synchronized (bufferLock) {
-                for (ServerSnapshot s : snapshots) {
-                    writer.write(String.format("%d,%.2f,%.1f,%d,%d,%d,%s\n",
-                            s.getTimestamp(), s.getTps(), s.getMemoryPercent(),
-                            s.getTotalChunksLoaded(), s.getTotalEntities(),
-                            s.getOnlinePlayers(), s.getServerState()));
-                }
+    /** Writes all snapshots. The old file is only replaced once the new one is complete. */
+    public synchronized void saveToDisk() {
+        List<ServerSnapshot> toSave;
+        synchronized (bufferLock) {
+            if (unsavedSnapshots == 0) {
+                return;
             }
+            toSave = new ArrayList<>(snapshots);
+            unsavedSnapshots = 0;
+        }
+        StringBuilder csv = new StringBuilder("timestamp,tps,memory,chunks,entities,players,state\n");
+        for (ServerSnapshot s : toSave) {
+            csv.append(String.format(Locale.ROOT, "%d,%.2f,%.1f,%d,%d,%d,%s%n",
+                    s.getTimestamp(), s.getTps(), s.getMemoryPercent(),
+                    s.getTotalChunksLoaded(), s.getTotalEntities(),
+                    s.getOnlinePlayers(), s.getServerState()));
+        }
+        Path file = dataFile();
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        try {
+            Files.write(temporary, csv.toString().getBytes(StandardCharsets.UTF_8));
+            Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
-            LagXpert.getInstance().getLogger().warning(
-                    "[PerformanceHistory] Failed to save history: " + e.getMessage());
+            LagXpert.getInstance().getLogger().warning("Could not save the performance history: " + e.getMessage());
         }
     }
 
-    /**
-     * Loads snapshots from disk on startup.
-     */
-    private void loadFromDisk() {
-        File file = new File(LagXpert.getInstance().getDataFolder(), "performance-history.dat");
-        if (!file.exists()) return;
+    private static Path dataFile() {
+        return LagXpert.getInstance().getDataFolder().toPath().resolve("performance-history.dat");
+    }
 
+    private void loadFromDisk() {
+        Path file = dataFile();
+        if (!Files.exists(file)) {
+            return;
+        }
+        long oldest = System.currentTimeMillis() - maxHistoryDays * 86_400_000L;
         try {
-            List<String> lines = Files.readAllLines(file.toPath());
+            List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
             synchronized (bufferLock) {
                 snapshots.clear();
-                for (int i = 1; i < lines.size() && snapshots.size() < maxSnapshots; i++) {
-                    String[] parts = lines.get(i).split(",");
-                    if (parts.length >= 7) {
-                        try {
-                            ServerSnapshot s = new ServerSnapshot(
-                                    Long.parseLong(parts[0]),
-                                    Double.parseDouble(parts[1]),
-                                    Double.parseDouble(parts[2]),
-                                    Integer.parseInt(parts[3]),
-                                    Integer.parseInt(parts[4]),
-                                    Integer.parseInt(parts[5]),
-                                    parts[6]
-                            );
-                            snapshots.addLast(s);
-                        } catch (NumberFormatException ignored) {
-                            // Skip corrupted lines
-                        }
+                for (String line : lines) {
+                    ServerSnapshot snapshot = parse(line);
+                    if (snapshot != null && snapshot.getTimestamp() >= oldest) {
+                        snapshots.addLast(snapshot);
                     }
                 }
+                while (snapshots.size() > maxSnapshots) {
+                    snapshots.removeFirst();
+                }
             }
-            LagXpert.getInstance().getLogger().info(
-                    "[PerformanceHistory] Loaded " + snapshots.size() + " snapshots from disk.");
         } catch (IOException e) {
-            LagXpert.getInstance().getLogger().warning(
-                    "[PerformanceHistory] Failed to load history: " + e.getMessage());
+            LagXpert.getInstance().getLogger().warning("Could not read the performance history: " + e.getMessage());
+        }
+    }
+
+    /** @return the snapshot, or null for the header and damaged lines */
+    private static ServerSnapshot parse(String line) {
+        String[] parts = line.split(",");
+        if (parts.length != 7) {
+            return null;
+        }
+        try {
+            return new ServerSnapshot(
+                    Long.parseLong(parts[0]), Double.parseDouble(parts[1]), Double.parseDouble(parts[2]),
+                    Integer.parseInt(parts[3]), Integer.parseInt(parts[4]), Integer.parseInt(parts[5]),
+                    parts[6]);
+        } catch (NumberFormatException e) {
+            return null;
         }
     }
 
@@ -455,11 +457,11 @@ public class PerformanceHistory {
         stats.put("snapshots", getSnapshotCount());
         stats.put("peak_players", getPeakPlayerCount());
         stats.put("peak_lag_hour", getPeakLagHour());
-        stats.put("peak_lag_hour_tps", String.format("%.2f", getAverageTpsForHour(getPeakLagHour())));
+        stats.put("peak_lag_hour_tps", String.format(Locale.ROOT, "%.2f", getAverageTpsForHour(getPeakLagHour())));
 
         TrendAnalysis trend = getEntityTrend(6);
         stats.put("entity_trend_direction", trend.getDirection());
-        stats.put("entity_trend_hourly", String.format("%.0f", trend.getHourlyChange()));
+        stats.put("entity_trend_hourly", String.format(Locale.ROOT, "%.0f", trend.getHourlyChange()));
 
         return stats;
     }

@@ -1,519 +1,482 @@
 package me.koyere.lagxpert.config;
 
 import me.koyere.lagxpert.LagXpert;
-import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
- * Handles automatic migration of configuration files from older versions
- * to maintain compatibility while adding new features.
- * 
- * Supports migration from:
- * - v2.1.x to v2.2 (adds multi-platform and smart mob management)
- * - Future version migrations can be added here
- * 
- * Performance optimizations:
- * - Only migrates when necessary (version check)
- * - Creates backup before migration
- * - Preserves user customizations
- * - Adds only missing keys, doesn't overwrite existing ones
+ * Brings the configuration of an older version up to date.
+ *
+ * Every file is rebuilt from the bundled, commented one with the owner's own values
+ * put back in:
+ * <ul>
+ *   <li>a value the owner changed is kept;</li>
+ *   <li>a value still at the old default follows the new default;</li>
+ *   <li>an option that no longer exists is dropped and listed in the report;</li>
+ *   <li>anything LagXpert never shipped (an extra profile, for example) is kept.</li>
+ * </ul>
+ * The previous files are copied to {@code backups/} first. A file with a syntax error
+ * is left alone and migrated on the first start after it has been repaired.
  */
 public class ConfigMigrator {
-    
-    /**
-     * Configuration schema version this build understands.
-     *
-     * Must be kept in step with the {@code config-version} shipped in
-     * config.yml. Leaving it stale is what caused this class to report
-     * "migrating from v2.7 to v2.2" and to create a fresh backup folder on
-     * every single server start.
-     */
-    private static final String CURRENT_VERSION = "2.7";
 
+    /** Raise together with config-version in config.yml whenever a key or default changes. */
+    static final String CURRENT_VERSION = "2.8";
+
+    /** Defaults of earlier releases, to tell them apart from values set by the owner. */
+    private static final String LEGACY_DEFAULTS = "legacy-defaults.yml";
+
+    private static final String CONFIG = "config.yml";
     private static final String VERSION_KEY = "config-version";
+    private static final String PENDING_FILE = "data/pending-migration.yml";
 
-    /** Prefix used for the backup folders this class creates. */
-    static final String BACKUP_PREFIX = "config-backup-v";
-    
+    static final List<String> FILES = Collections.unmodifiableList(Arrays.asList(
+            CONFIG, "mobs.yml", "storage.yml", "redstone.yml", "alerts.yml", "task.yml", "messages.yml",
+            "itemcleaner.yml", "entitycleanup.yml", "monitoring.yml", "chunks.yml",
+            "emergency-controller.yml", "profiles.yml", "explosions.yml", "vehicles.yml",
+            "abilities.yml", "console-filter.yml"));
+
     /**
-     * Performs automatic migration of all configuration files if needed.
-     * Called during plugin initialization.
+     * Sections whose entries belong to the owner. An entry that is missing there was
+     * deleted on purpose and is not added again.
      */
+    private static final Map<String, List<String>> OWNER_SECTIONS = new HashMap<>();
+
+    static {
+        OWNER_SECTIONS.put("itemcleaner.yml", Collections.singletonList(
+                "item-cleaner.broken-block-tracking.custom-grace-periods"));
+        OWNER_SECTIONS.put("profiles.yml", Collections.singletonList("profiles"));
+    }
+
+    /** Options that got another name in the same file: file, old path, new path. */
+    private static final String[][] RENAMED = {
+            {"itemcleaner.yml", "abyss.messages.recover-fail-full-inv", "abyss.messages.inventory-full"}
+    };
+
+    /** Options that moved: old file and path, new file and path. */
+    private static final String[][] MOVED = {
+            {"chunks.yml", "chunk-management.world-settings.enabled", CONFIG, "per-world-settings.enabled"}
+    };
+
+    // ─── Entry point ────────────────────────────────────────────────────
+
+    /** Called once on startup, after missing files have been created. */
     public static void migrateConfigurations() {
+        File folder = LagXpert.getInstance().getDataFolder();
         try {
-            File configFile = new File(LagXpert.getInstance().getDataFolder(), "config.yml");
-            
-            if (!configFile.exists()) {
-                // Fresh installation, no migration needed
-                return;
-            }
-            
-            FileConfiguration config = YamlConfiguration.loadConfiguration(configFile);
-            String currentConfigVersion = config.getString(VERSION_KEY, "2.1.1");
-
-            int comparison = compareVersions(currentConfigVersion, CURRENT_VERSION);
-
-            if (comparison > 0) {
-                // The config was written by a NEWER build than this one. Migrating
-                // would be a downgrade, so refuse and leave everything untouched.
-                LagXpert.getInstance().getLogger().warning(
-                        "[ConfigMigrator] Configuration is version v" + currentConfigVersion +
-                                " but this build expects v" + CURRENT_VERSION +
-                                ". Refusing to downgrade; no changes made. " +
-                                "If you rolled the plugin back, restore your configuration backup.");
-                return;
-            }
-
-            if (comparison == 0) {
-                // Already current. Nothing to do, and crucially no backup created.
-                return;
-            }
-
-            // Only older configurations reach this point.
-            if (!hasMigrationPathFrom(currentConfigVersion)) {
-                // Nothing this class knows how to transform. Stamp the version so the
-                // check does not repeat forever, but do not touch anything else and do
-                // not create a backup for a no-op.
-                LagXpert.getInstance().getLogger().info(
-                        "[ConfigMigrator] Configuration v" + currentConfigVersion +
-                                " needs no structural changes for v" + CURRENT_VERSION +
-                                "; new keys will use their defaults.");
-                stampVersion();
-                return;
-            }
-
-            LagXpert.getInstance().getLogger().info("[ConfigMigrator] Migrating configurations from v" + currentConfigVersion + " to v" + CURRENT_VERSION);
-
-            // Create backup only when a real migration is about to run.
-            createConfigBackup(currentConfigVersion);
-
-            if (isVersion21x(currentConfigVersion)) {
-                migrateFrom21xTo22x();
-            }
-
-            // Always finish on the current schema version, whatever path ran.
-            stampVersion();
-
-            LagXpert.getInstance().getLogger().info("[ConfigMigrator] Configuration migration completed successfully!");
-
+            migrate(folder);
         } catch (Exception e) {
-            LagXpert.getInstance().getLogger().severe("[ConfigMigrator] Failed to migrate configurations: " + e.getMessage());
-            e.printStackTrace();
+            YamlFiles.logger().severe("The configuration could not be updated: " + e.getMessage()
+                    + ". Your files were kept as they are; LagXpert uses defaults for new options.");
         }
     }
-    
+
+    static void migrate(File folder) throws IOException {
+        YamlConfiguration config;
+        try {
+            config = parseFile(new File(folder, CONFIG));
+        } catch (InvalidConfigurationException e) {
+            YamlFiles.reportBroken(CONFIG, e);
+            return; // The version is unknown until the file is repaired.
+        }
+
+        String version = config.getString(VERSION_KEY, "2.0");
+        File pendingFile = new File(folder, PENDING_FILE);
+        List<String> files = new ArrayList<>();
+        String from;
+        if (compareVersions(version, CURRENT_VERSION) < 0) {
+            files.addAll(FILES);
+            from = version;
+        } else if (pendingFile.exists()) {
+            YamlConfiguration pending = YamlConfiguration.loadConfiguration(pendingFile);
+            files.addAll(pending.getStringList("files"));
+            from = pending.getString("from", version);
+            if (!anyRepaired(folder, files)) {
+                return;
+            }
+        } else {
+            return;
+        }
+
+        File backup = backup(folder, from);
+        YamlConfiguration shipped = YamlFiles.bundled(LEGACY_DEFAULTS);
+        List<String> report = new ArrayList<>();
+        List<String> stillBroken = new ArrayList<>();
+        Map<String, YamlConfiguration> before = new HashMap<>();
+        int kept = 0;
+
+        for (String name : files) {
+            File file = new File(folder, name);
+            String bundled = YamlFiles.bundledText(name);
+            if (!file.exists() || bundled == null) {
+                continue;
+            }
+            try {
+                String text = YamlFiles.read(file);
+                before.put(name, YamlFiles.parse(text));
+                Merge merge = merge(name, bundled, text, legacyDefaults(shipped, name, from));
+                if (!merge.text.equals(text)) {
+                    YamlFiles.write(file, merge.text);
+                }
+                kept += merge.kept.size();
+                merge.describe(name, report);
+            } catch (InvalidConfigurationException e) {
+                YamlFiles.reportBroken(name, e);
+                stillBroken.add(name);
+            } catch (IOException e) {
+                YamlFiles.logger().severe("Could not update " + name + ": " + e.getMessage());
+                stillBroken.add(name);
+            }
+        }
+
+        if (files.contains(CONFIG)) {
+            moveOptions(folder, before, report);
+            migrateWorldFiles(folder, before.get("chunks.yml"), shipped, report);
+            WorldConfigManager.saveDefaultFiles(folder);
+        }
+        savePending(pendingFile, from, stillBroken);
+
+        report.add(0, "Configuration updated from " + from + " to " + CURRENT_VERSION
+                + ". The files in this folder are your previous ones.");
+        YamlFiles.write(new File(backup, "CHANGES.txt"), String.join("\n", report) + "\n");
+
+        YamlFiles.logger().info("Configuration updated from " + from + " to " + CURRENT_VERSION + ". "
+                + kept + " setting(s) you had changed were kept.");
+        YamlFiles.logger().info("Backup and list of changes: " + folder.getName() + "/backups/" + backup.getName());
+        if (new File(folder, "lagshield.yml").exists()) {
+            YamlFiles.logger().info("lagshield.yml is no longer used and can be deleted; see emergency-controller.yml.");
+        }
+    }
+
+    private static boolean anyRepaired(File folder, List<String> files) throws IOException {
+        boolean repaired = false;
+        for (String name : files) {
+            try {
+                parseFile(new File(folder, name));
+                repaired = true;
+            } catch (InvalidConfigurationException e) {
+                YamlFiles.reportBroken(name, e);
+            }
+        }
+        return repaired;
+    }
+
+    // ─── Merging ────────────────────────────────────────────────────────
+
+    /** Result of rebuilding one file. */
+    static final class Merge {
+        String text;
+        final Map<String, Object> kept = new LinkedHashMap<>();
+        final List<String> upgraded = new ArrayList<>();
+        final List<String> added = new ArrayList<>();
+        final List<String> dropped = new ArrayList<>();
+
+        void describe(String name, List<String> report) {
+            if (kept.isEmpty() && upgraded.isEmpty() && added.isEmpty() && dropped.isEmpty()) {
+                return;
+            }
+            report.add("");
+            report.add(name);
+            kept.forEach((path, value) -> report.add("  kept yours:   " + path + " = " + value));
+            upgraded.forEach(line -> report.add("  new default:  " + line));
+            added.forEach(line -> report.add("  new option:   " + line));
+            dropped.forEach(line -> report.add("  removed:      " + line));
+        }
+    }
+
+    static Merge merge(String name, String bundledText, String userText, Map<String, Object> legacy)
+            throws InvalidConfigurationException {
+        YamlConfiguration bundled = YamlFiles.parse(bundledText);
+        YamlConfiguration user = YamlFiles.parse(userText);
+        Map<String, Object> defaults = YamlFiles.flatten(bundled);
+        Map<String, Object> mine = YamlFiles.flatten(user);
+        Map<String, Object> changes = new LinkedHashMap<>();
+        Merge result = new Merge();
+
+        for (Map.Entry<String, Object> entry : mine.entrySet()) {
+            String path = entry.getKey();
+            Object value = entry.getValue();
+            Object old = legacy.get(path);
+            boolean untouched = old != null && YamlFiles.same(value, old);
+
+            // A message that used to be one line and now has a long and a short form.
+            String target = bundled.isConfigurationSection(path) && defaults.containsKey(path + ".full")
+                    ? path + ".full" : currentName(name, path);
+
+            if (path.equals(VERSION_KEY)) {
+                continue;
+            }
+            if (defaults.containsKey(target)) {
+                Object current = defaults.get(target);
+                if (YamlFiles.same(value, current)) {
+                    continue;
+                }
+                if (untouched) {
+                    result.upgraded.add(path + ": " + value + " -> " + current);
+                } else if (current instanceof List != value instanceof List) {
+                    result.dropped.add(path + " = " + value + " (this option now has another format)");
+                } else {
+                    changes.put(target, value);
+                    result.kept.put(target, value);
+                }
+            } else if ((legacy.containsKey(path) && (untouched || !isOwnEntry(name, path)))
+                    || conflicts(bundled, defaults, path)) {
+                result.dropped.add(path + (untouched ? "" : " = " + value + " (you had changed this)"));
+            } else {
+                changes.put(path, value);
+                result.kept.put(path, value);
+            }
+        }
+
+        for (String section : OWNER_SECTIONS.getOrDefault(name, Collections.emptyList())) {
+            ConfigurationSection own = user.getConfigurationSection(section);
+            ConfigurationSection shipped = bundled.getConfigurationSection(section);
+            if (own != null && shipped != null) {
+                for (String entry : shipped.getKeys(false)) {
+                    if (!own.contains(entry)) {
+                        changes.put(section + "." + entry, null);
+                    }
+                }
+            }
+        }
+        for (String path : defaults.keySet()) {
+            if (!mine.containsKey(path) && !removed(changes, path)
+                    && !(path.endsWith(".full") && mine.containsKey(path.substring(0, path.length() - 5)))) {
+                result.added.add(path + " = " + defaults.get(path));
+            }
+        }
+        result.text = YamlFiles.edit(bundledText, changes);
+        return result;
+    }
+
+    private static String currentName(String file, String path) {
+        for (String[] rename : RENAMED) {
+            if (rename[0].equals(file) && rename[1].equals(path)) {
+                return rename[2];
+            }
+        }
+        return path;
+    }
+
+    /** True for a direct entry of a list-like section that belongs to the owner. */
+    private static boolean isOwnEntry(String file, String path) {
+        int dot = path.lastIndexOf('.');
+        return dot > 0 && OWNER_SECTIONS.getOrDefault(file, Collections.emptyList())
+                .contains(path.substring(0, dot));
+    }
+
+    private static boolean removed(Map<String, Object> changes, String path) {
+        for (Map.Entry<String, Object> change : changes.entrySet()) {
+            if (change.getValue() == null && (path + ".").startsWith(change.getKey() + ".")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True when the path cannot exist next to the bundled layout. */
+    private static boolean conflicts(YamlConfiguration bundled, Map<String, Object> defaults, String path) {
+        if (bundled.isConfigurationSection(path)) {
+            return true;
+        }
+        for (int dot = path.lastIndexOf('.'); dot > 0; dot = path.lastIndexOf('.', dot - 1)) {
+            if (defaults.containsKey(path.substring(0, dot))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** What a file contained when it was shipped with the given version. */
+    static Map<String, Object> legacyDefaults(YamlConfiguration all, String name, String version) {
+        String key = name.replace(".yml", "");
+        Map<String, Object> values = new HashMap<>();
+        addSection(values, all.getConfigurationSection("v2_7." + key));
+        if (compareVersions(version, "2.7") < 0) {
+            addSection(values, all.getConfigurationSection("v2_6." + key));
+        }
+        return values;
+    }
+
+    private static void addSection(Map<String, Object> values, ConfigurationSection section) {
+        if (section != null) {
+            values.putAll(YamlFiles.flatten(section));
+        }
+    }
+
+    private static void moveOptions(File folder, Map<String, YamlConfiguration> before, List<String> report)
+            throws IOException {
+        for (String[] move : MOVED) {
+            YamlConfiguration source = before.get(move[0]);
+            if (source == null || !source.contains(move[1])) {
+                continue;
+            }
+            Object value = source.get(move[1]);
+            YamlConfiguration target = YamlFiles.bundled(move[2]);
+            if (!target.contains(move[3]) || YamlFiles.same(value, target.get(move[3]))) {
+                continue;
+            }
+            File file = new File(folder, move[2]);
+            try {
+                YamlFiles.write(file, YamlFiles.edit(YamlFiles.read(file),
+                        Collections.singletonMap(move[3], value)));
+                report.add("");
+                report.add(move[0] + ": " + move[1] + " is now " + move[3] + " in " + move[2]
+                        + "; your value (" + value + ") was moved there.");
+            } catch (InvalidConfigurationException e) {
+                YamlFiles.reportBroken(move[2], e);
+            }
+        }
+    }
+
+    // ─── Per-world files ────────────────────────────────────────────────
+
     /**
-     * Compares two dotted version strings numerically.
-     *
-     * Replaces the previous string-inequality check, which treated any version
-     * that was not literally equal to the target as needing migration. That made
-     * a newer configuration look like an older one and triggered a bogus
-     * "migration" plus a backup folder on every startup.
-     *
-     * Missing components are treated as zero, so {@code 2.7} and {@code 2.7.0}
-     * compare equal. Non-numeric components are treated as zero rather than
-     * throwing, because a hand-edited version string must not break startup.
-     *
-     * @return negative if {@code a} is older, zero if equal, positive if newer
+     * Until 2.7 templates were written to config/worlds but overrides were read from
+     * worlds. Files that had an effect move to config/worlds; generated files that
+     * nobody edited are replaced by the commented examples, so no world changes its
+     * behaviour because of the update.
      */
+    private static void migrateWorldFiles(File folder, YamlConfiguration oldChunks, YamlConfiguration shipped,
+                                          List<String> report) throws IOException {
+        boolean wasActive = oldChunks != null
+                && oldChunks.getBoolean("chunk-management.world-settings.enabled", false);
+        File target = new File(folder, WorldConfigManager.FOLDER);
+        File[] current = target.listFiles((dir, name) -> name.endsWith(".yml"));
+        if (current != null) {
+            for (File file : current) {
+                if (isGeneratedWorldFile(file, shipped)) {
+                    Files.delete(file.toPath()); // The commented example takes its place.
+                }
+            }
+        }
+
+        File legacyFolder = new File(folder, "worlds");
+        File[] legacy = legacyFolder.listFiles((dir, name) -> name.endsWith(".yml"));
+        if (legacy == null) {
+            return;
+        }
+        Files.createDirectories(target.toPath());
+        for (File file : legacy) {
+            File destination = new File(target, file.getName());
+            boolean generated = isGeneratedWorldFile(file, shipped);
+            if (generated && (!wasActive || destination.exists())) {
+                Files.delete(file.toPath());
+                continue;
+            }
+            if (destination.exists()) {
+                Files.move(destination.toPath(), new File(target, file.getName() + ".unused").toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+                report.add("config/worlds/" + file.getName() + " never had an effect in earlier versions; it was "
+                        + "renamed to " + file.getName() + ".unused and replaced by worlds/" + file.getName() + ".");
+            }
+            Files.move(file.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            report.add("worlds/" + file.getName() + " was moved to config/worlds/" + file.getName() + ".");
+        }
+        String[] left = legacyFolder.list();
+        if (left != null && left.length == 0) {
+            Files.delete(legacyFolder.toPath());
+        }
+    }
+
+    /** True for a per-world file that 2.7 or older generated and nobody changed. */
+    static boolean isGeneratedWorldFile(File file, YamlConfiguration all) {
+        Map<String, Object> values;
+        try {
+            values = YamlFiles.flatten(parseFile(file));
+        } catch (InvalidConfigurationException | IOException e) {
+            return false;
+        }
+        values.keySet().removeIf(key -> key.startsWith("#"));
+        if (values.isEmpty()) {
+            return true;
+        }
+        for (String template : new String[]{"worlds.nether", "worlds.the_end"}) {
+            ConfigurationSection section = all.getConfigurationSection(template);
+            if (section == null) {
+                continue;
+            }
+            Map<String, Object> generated = YamlFiles.flatten(section);
+            boolean equal = generated.keySet().equals(values.keySet());
+            for (Map.Entry<String, Object> entry : generated.entrySet()) {
+                equal = equal && YamlFiles.same(entry.getValue(), values.get(entry.getKey()));
+            }
+            if (equal) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ─── Files ──────────────────────────────────────────────────────────
+
+    private static YamlConfiguration parseFile(File file) throws InvalidConfigurationException, IOException {
+        return file.exists() ? YamlFiles.parse(YamlFiles.read(file)) : new YamlConfiguration();
+    }
+
+    private static File backup(File folder, String version) throws IOException {
+        String stamp = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss").format(new Date());
+        File backup = new File(folder, "backups/config-" + version.replaceAll("[^0-9A-Za-z.]", "_") + "_" + stamp);
+        copyYamlFiles(folder, backup);
+        copyYamlFiles(new File(folder, "worlds"), new File(backup, "worlds"));
+        copyYamlFiles(new File(folder, WorldConfigManager.FOLDER), new File(backup, WorldConfigManager.FOLDER));
+        return backup;
+    }
+
+    private static void copyYamlFiles(File from, File to) throws IOException {
+        File[] files = from.listFiles((dir, name) -> name.endsWith(".yml"));
+        if (files == null) {
+            return;
+        }
+        Files.createDirectories(to.toPath());
+        for (File file : files) {
+            Files.copy(file.toPath(), new File(to, file.getName()).toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static void savePending(File file, String from, List<String> files) throws IOException {
+        if (files.isEmpty()) {
+            Files.deleteIfExists(file.toPath());
+            return;
+        }
+        YamlConfiguration pending = new YamlConfiguration();
+        pending.set("from", from);
+        pending.set("files", files);
+        YamlFiles.write(file, pending.saveToString());
+    }
+
     static int compareVersions(String a, String b) {
-        if (a == null) a = "0";
-        if (b == null) b = "0";
-
-        String[] left = a.trim().split("\\.");
-        String[] right = b.trim().split("\\.");
-        int length = Math.max(left.length, right.length);
-
-        for (int i = 0; i < length; i++) {
-            int l = parseComponent(i < left.length ? left[i] : "0");
-            int r = parseComponent(i < right.length ? right[i] : "0");
-            if (l != r) {
-                return l < r ? -1 : 1;
+        String[] first = a.split("\\.");
+        String[] second = b.split("\\.");
+        for (int i = 0; i < Math.max(first.length, second.length); i++) {
+            int difference = Integer.compare(part(first, i), part(second, i));
+            if (difference != 0) {
+                return difference;
             }
         }
         return 0;
     }
 
-    private static int parseComponent(String raw) {
-        try {
-            // Tolerate suffixes such as "2.7-SNAPSHOT" by keeping leading digits only.
-            StringBuilder digits = new StringBuilder();
-            for (char c : raw.trim().toCharArray()) {
-                if (Character.isDigit(c)) {
-                    digits.append(c);
-                } else {
-                    break;
-                }
-            }
-            return digits.length() == 0 ? 0 : Integer.parseInt(digits.toString());
-        } catch (NumberFormatException e) {
+    private static int part(String[] parts, int index) {
+        if (index >= parts.length) {
             return 0;
         }
-    }
-
-    /**
-     * Returns true when this class has an actual transformation to apply for the
-     * given older configuration version.
-     *
-     * Versions newer than the last structural change need no transformation:
-     * Bukkit supplies defaults for keys that are simply absent, so the only work
-     * required is stamping the version forward.
-     */
-    private static boolean hasMigrationPathFrom(String version) {
-        return isVersion21x(version);
-    }
-
-    /**
-     * Checks if current version is from the 2.1.x series or older.
-     *
-     * Null-tolerant: an operator who empties the {@code config-version:} line by
-     * hand must not cause a startup failure.
-     */
-    private static boolean isVersion21x(String version) {
-        if (version == null) {
-            return false;
-        }
-        String trimmed = version.trim();
-        return trimmed.startsWith("2.1") || trimmed.equals("2.0") || trimmed.startsWith("1.");
-    }
-
-    /**
-     * Writes the current schema version into config.yml without touching
-     * anything else, so the migration check does not repeat on every startup.
-     */
-    private static void stampVersion() {
-        try {
-            File configFile = new File(LagXpert.getInstance().getDataFolder(), "config.yml");
-            if (!configFile.exists()) {
-                return;
-            }
-            FileConfiguration config = YamlConfiguration.loadConfiguration(configFile);
-            config.set(VERSION_KEY, CURRENT_VERSION);
-            config.save(configFile);
-        } catch (IOException e) {
-            LagXpert.getInstance().getLogger().warning(
-                    "[ConfigMigrator] Could not update " + VERSION_KEY + " in config.yml: " + e.getMessage());
-        }
-    }
-
-    /**
-     * Counts the backup folders this class has previously created.
-     *
-     * Used to warn operators who accumulated backups while the stale version
-     * constant was creating one on every restart. Nothing is deleted
-     * automatically; removing a backup is the operator's decision.
-     */
-    private static int countExistingBackups() {
-        try {
-            File dataFolder = LagXpert.getInstance().getDataFolder();
-            File[] entries = dataFolder.listFiles(
-                    (dir, name) -> name.startsWith(BACKUP_PREFIX) && new File(dir, name).isDirectory());
-            return entries == null ? 0 : entries.length;
-        } catch (Exception e) {
-            return 0;
-        }
-    }
-    
-    /**
-     * Creates a backup of all configuration files before migration.
-     */
-    private static void createConfigBackup(String currentVersion) {
-        try {
-            // Warn if backups have piled up. Earlier builds created one on every
-            // startup because of the stale version constant.
-            int existing = countExistingBackups();
-            if (existing >= 5) {
-                LagXpert.getInstance().getLogger().warning(
-                        "[ConfigMigrator] " + existing + " configuration backup folder(s) already exist in " +
-                                "the LagXpert data folder. They are safe to delete once you no longer need them.");
-            }
-
-            String timestamp = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss").format(new Date());
-            String backupFolder = BACKUP_PREFIX + currentVersion + "_" + timestamp;
-            
-            File backupDir = new File(LagXpert.getInstance().getDataFolder(), backupFolder);
-            if (!backupDir.exists()) {
-                backupDir.mkdirs();
-            }
-            
-            // List of config files to backup
-            String[] configFiles = {
-                "config.yml", "mobs.yml", "storage.yml", "redstone.yml", 
-                "alerts.yml", "task.yml", "messages.yml", "itemcleaner.yml",
-                "entitycleanup.yml", "monitoring.yml", "chunks.yml"
-            };
-            
-            for (String configFile : configFiles) {
-                File sourceFile = new File(LagXpert.getInstance().getDataFolder(), configFile);
-                if (sourceFile.exists()) {
-                    File backupFile = new File(backupDir, configFile);
-                    copyFile(sourceFile, backupFile);
-                }
-            }
-            
-            // Backup worlds folder if it exists
-            File worldsFolder = new File(LagXpert.getInstance().getDataFolder(), "worlds");
-            if (worldsFolder.exists()) {
-                File worldsBackup = new File(backupDir, "worlds");
-                copyDirectory(worldsFolder, worldsBackup);
-            }
-            
-            LagXpert.getInstance().getLogger().info("[ConfigMigrator] Configuration backup created: " + backupFolder);
-            
-        } catch (Exception e) {
-            LagXpert.getInstance().getLogger().warning("[ConfigMigrator] Failed to create backup: " + e.getMessage());
-        }
-    }
-    
-    /**
-     * Migrates configurations from version 2.1.x to 2.2.
-     * Adds new configuration sections while preserving existing settings.
-     */
-    private static void migrateFrom21xTo22x() throws IOException {
-        try {
-            // Migrate main config.yml
-            migrateMainConfig();
-            
-            // Migrate mobs.yml for smart mob management
-            migrateMobsConfig();
-            
-            // Create/update new configuration sections
-            addPlatformDetectionConfig();
-            addBedrockCompatibilityConfig();
-            addSmartMobManagementConfig();
-            
-            LagXpert.getInstance().getLogger().info("[ConfigMigrator] v2.1.x → v2.2 migration completed");
-            
-        } catch (IOException e) {
-            LagXpert.getInstance().getLogger().severe("[ConfigMigrator] Migration from v2.1.x failed: " + e.getMessage());
-            // Re-throw as RuntimeException to avoid method signature changes
-            throw new RuntimeException("Configuration migration failed", e);
-        } catch (Exception e) {
-            LagXpert.getInstance().getLogger().severe("[ConfigMigrator] Migration from v2.1.x failed: " + e.getMessage());
-            throw new RuntimeException("Configuration migration failed", e);
-        }
-    }
-    
-    /**
-     * Migrates the main config.yml file.
-     */
-    private static void migrateMainConfig() throws IOException {
-        File configFile = new File(LagXpert.getInstance().getDataFolder(), "config.yml");
-        FileConfiguration config = YamlConfiguration.loadConfiguration(configFile);
-        
-        // Add new module toggles
-        if (!config.contains("modules.auto-mob-removal")) {
-            config.set("modules.auto-mob-removal", true);
-        }
-        
-        if (!config.contains("modules.bedrock-compatibility")) {
-            config.set("modules.bedrock-compatibility", true);
-        }
-        
-        if (!config.contains("modules.platform-detection")) {
-            config.set("modules.platform-detection", true);
-        }
-        
-        // Update version
-        config.set(VERSION_KEY, CURRENT_VERSION);
-        
-        config.save(configFile);
-    }
-    
-    /**
-     * Migrates mobs.yml to include smart mob management settings.
-     */
-    private static void migrateMobsConfig() throws IOException {
-        File mobsFile = new File(LagXpert.getInstance().getDataFolder(), "mobs.yml");
-        FileConfiguration mobsConfig = YamlConfiguration.loadConfiguration(mobsFile);
-        
-        // Add smart mob management section
-        if (!mobsConfig.contains("smart-management")) {
-            mobsConfig.set("smart-management.enabled", true);
-            mobsConfig.set("smart-management.scan-interval-ticks", 200);
-            mobsConfig.set("smart-management.max-mobs-per-tick-removal", 10);
-            mobsConfig.set("smart-management.chunk-processing-cooldown-seconds", 30);
-            
-            // Protection settings
-            mobsConfig.set("smart-management.protection.named-mobs", true);
-            mobsConfig.set("smart-management.protection.tamed-animals", true);
-            mobsConfig.set("smart-management.protection.leashed-entities", true);
-            mobsConfig.set("smart-management.protection.equipped-mobs", true);
-            mobsConfig.set("smart-management.protection.plugin-entities", true);
-            mobsConfig.set("smart-management.protection.villagers-with-trades", true);
-            
-            // Protected entity types
-            mobsConfig.set("smart-management.protected-types", java.util.Arrays.asList(
-                "WITHER", "ENDER_DRAGON", "VILLAGER", "IRON_GOLEM"
-            ));
-            
-            // Notification settings
-            mobsConfig.set("smart-management.notifications.enabled", true);
-            mobsConfig.set("smart-management.notifications.message", 
-                "&e[LagXpert] &7Removed &c{removed} &7excess mobs. &8({original} → {remaining}, limit: {limit})");
-            
-            // World settings
-            mobsConfig.set("smart-management.enabled-worlds", java.util.Arrays.asList("all"));
-        }
-        
-        mobsConfig.save(mobsFile);
-    }
-    
-    /**
-     * Adds platform detection configuration.
-     */
-    private static void addPlatformDetectionConfig() throws IOException {
-        File configFile = new File(LagXpert.getInstance().getDataFolder(), "config.yml");
-        FileConfiguration config = YamlConfiguration.loadConfiguration(configFile);
-        
-        if (!config.contains("platform-detection")) {
-            config.set("platform-detection.auto-detect", true);
-            config.set("platform-detection.force-bukkit-scheduler", false);
-            config.set("platform-detection.debug-platform-info", false);
-            
-            // Folia-specific settings
-            config.set("platform-detection.folia.use-region-scheduler", true);
-            config.set("platform-detection.folia.use-async-scheduler", true);
-            config.set("platform-detection.folia.optimize-chunk-operations", true);
-        }
-        
-        config.save(configFile);
-    }
-    
-    /**
-     * Adds Bedrock compatibility configuration.
-     */
-    private static void addBedrockCompatibilityConfig() throws IOException {
-        File configFile = new File(LagXpert.getInstance().getDataFolder(), "config.yml");
-        FileConfiguration config = YamlConfiguration.loadConfiguration(configFile);
-        
-        if (!config.contains("bedrock-compatibility")) {
-            config.set("bedrock-compatibility.enabled", true);
-            config.set("bedrock-compatibility.auto-detect-players", true);
-            config.set("bedrock-compatibility.cache-player-platform", true);
-            
-            // GUI optimizations
-            config.set("bedrock-compatibility.gui.optimize-for-bedrock", true);
-            config.set("bedrock-compatibility.gui.max-inventory-size", 36);
-            config.set("bedrock-compatibility.gui.simplify-item-data", true);
-            config.set("bedrock-compatibility.gui.fallback-to-chat", true);
-            config.set("bedrock-compatibility.gui.bedrock-safe-materials", true);
-            
-            // Geyser/Floodgate integration
-            config.set("bedrock-compatibility.integrations.geyser", true);
-            config.set("bedrock-compatibility.integrations.floodgate", true);
-            config.set("bedrock-compatibility.integrations.auto-detect-plugins", true);
-        }
-        
-        config.save(configFile);
-    }
-    
-    /**
-     * Adds smart mob management configuration section.
-     */
-    private static void addSmartMobManagementConfig() throws IOException {
-        File configFile = new File(LagXpert.getInstance().getDataFolder(), "config.yml");
-        FileConfiguration config = YamlConfiguration.loadConfiguration(configFile);
-        
-        if (!config.contains("smart-mob-management")) {
-            config.set("smart-mob-management.enabled", true);
-            config.set("smart-mob-management.performance.max-chunks-per-tick", 5);
-            config.set("smart-mob-management.performance.max-removals-per-chunk-per-tick", 10);
-            config.set("smart-mob-management.performance.chunk-cooldown-seconds", 30);
-            
-            // Priority system
-            config.set("smart-mob-management.priority.farm-animals", 1);
-            config.set("smart-mob-management.priority.hostile-mobs", 2);
-            config.set("smart-mob-management.priority.neutral-mobs", 3);
-            config.set("smart-mob-management.priority.valuable-entities", 5);
-            config.set("smart-mob-management.priority.boss-entities", 10);
-            
-            // Debug settings
-            config.set("smart-mob-management.debug.log-removals", false);
-            config.set("smart-mob-management.debug.log-protections", false);
-            config.set("smart-mob-management.debug.log-performance", false);
-        }
-        
-        config.save(configFile);
-    }
-    
-    /**
-     * Helper method to copy a file.
-     */
-    private static void copyFile(File source, File destination) throws IOException {
-        if (!destination.getParentFile().exists()) {
-            destination.getParentFile().mkdirs();
-        }
-        
-        java.nio.file.Files.copy(source.toPath(), destination.toPath(), 
-            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-    }
-    
-    /**
-     * Helper method to copy a directory recursively.
-     */
-    private static void copyDirectory(File source, File destination) throws IOException {
-        if (!destination.exists()) {
-            destination.mkdirs();
-        }
-        
-        File[] files = source.listFiles();
-        if (files != null) {
-            for (File file : files) {
-                File destFile = new File(destination, file.getName());
-                if (file.isDirectory()) {
-                    copyDirectory(file, destFile);
-                } else {
-                    copyFile(file, destFile);
-                }
-            }
-        }
-    }
-    
-    /**
-     * Gets the current configuration version.
-     */
-    public static String getCurrentConfigVersion() {
-        try {
-            File configFile = new File(LagXpert.getInstance().getDataFolder(), "config.yml");
-            if (configFile.exists()) {
-                FileConfiguration config = YamlConfiguration.loadConfiguration(configFile);
-                return config.getString(VERSION_KEY, "2.1.1");
-            }
-        } catch (Exception e) {
-            LagXpert.getInstance().getLogger().warning("[ConfigMigrator] Could not read config version: " + e.getMessage());
-        }
-        return "unknown";
-    }
-    
-    /**
-     * Checks if configurations are at or beyond the expected schema version.
-     */
-    public static boolean isConfigUpToDate() {
-        return compareVersions(getCurrentConfigVersion(), CURRENT_VERSION) >= 0;
-    }
-
-    /**
-     * Gets migration status information.
-     */
-    public static Map<String, Object> getMigrationInfo() {
-        String configVersion = getCurrentConfigVersion();
-        int comparison = compareVersions(configVersion, CURRENT_VERSION);
-
-        Map<String, Object> info = new HashMap<>();
-        info.put("current_version", CURRENT_VERSION);
-        info.put("config_version", configVersion);
-        info.put("is_up_to_date", comparison >= 0);
-        info.put("needs_migration", comparison < 0);
-        info.put("is_newer_than_plugin", comparison > 0);
-        info.put("existing_backups", countExistingBackups());
-        return info;
+        String digits = parts[index].replaceAll("[^0-9]", "");
+        return digits.isEmpty() || digits.length() > 6 ? 0 : Integer.parseInt(digits);
     }
 }

@@ -2,373 +2,349 @@ package me.koyere.lagxpert.tasks;
 
 import me.koyere.lagxpert.LagXpert;
 import me.koyere.lagxpert.system.AbyssManager;
-import me.koyere.lagxpert.system.AbyssTracker; // For bStats
 import me.koyere.lagxpert.system.ActionLogger;
 import me.koyere.lagxpert.system.EmergencyController;
 import me.koyere.lagxpert.system.RecentlyBrokenBlocksTracker;
 import me.koyere.lagxpert.utils.ConfigManager;
 import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.RegionizedSweeper;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.World;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.inventory.meta.BlockStateMeta;
+import org.bukkit.inventory.meta.EnchantmentStorageMeta;
+import org.bukkit.inventory.meta.ItemMeta;
 
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 /**
- * Periodically removes dropped items from the ground to reduce lag.
- * Supports exclusions and per-world filtering by fetching configuration from ConfigManager.
- * Integrates with Abyss recovery system and handles its own warning cycle.
- * Fixed exclusion logic to properly handle excluded items.
- * 
- * Enhanced with recently broken blocks tracking to provide grace periods
- * for items that players just broke but haven't collected yet.
+ * Clears dropped items from the ground: a scheduled cycle with a warning, and the
+ * on-demand runs used by commands and by the emergency response.
+ *
+ * A cycle first counts what could be removed. When that is not worth a cleanup,
+ * nothing happens and nobody is bothered with a warning.
  */
-public class ItemCleanerTask extends BukkitRunnable {
+public class ItemCleanerTask implements Runnable {
+
+    /** A cycle that has not finished by then is considered lost and a new one may start. */
+    private static final long CYCLE_TIMEOUT_MS = 120_000L;
+
+    /** Normal drops wait two seconds at most; a longer delay is a display item of another plugin. */
+    private static final int DISPLAY_PICKUP_DELAY = 6000;
+
+    /** Start of the running cycle, or 0. Prevents overlapping cycles with a short interval. */
+    private static final AtomicLong cycleStartedAt = new AtomicLong();
+
+    // Added after 1.16.5.
+    private static final Method UNLIMITED_LIFETIME = find(Item.class, "isUnlimitedLifetime");
+    private static final Method WILL_AGE = find(Item.class, "willAge");
+    private static final Method BUNDLE_HAS_ITEMS = find("org.bukkit.inventory.meta.BundleMeta", "hasItems");
+
+    /** Outcome of a cleanup. All numbers are item stacks lying on the ground. */
+    public static final class Result {
+        private final int removed;
+        private final int kept;
+
+        private Result(int removed, int kept) {
+            this.removed = removed;
+            this.kept = kept;
+        }
+
+        public int getRemoved() { return removed; }
+
+        /** Items left alone: excluded, valuable, recent, or owned by another plugin. */
+        public int getKept() { return kept; }
+    }
+
+    // ─── Scheduled cycle ────────────────────────────────────────────────
 
     @Override
     public void run() {
         if (!ConfigManager.isItemCleanerModuleEnabled()) {
             return;
         }
+        AbyssManager.purge();
 
-        List<String> enabledWorlds = ConfigManager.getItemCleanerEnabledWorlds();
-        boolean hasPlayersInEnabledWorlds = false;
-
-        // Check if any enabled world has players before broadcasting
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            World playerWorld = player.getWorld();
-            boolean worldEnabled = enabledWorlds.stream().anyMatch(
-                    w -> w.equalsIgnoreCase("all") || w.equalsIgnoreCase(playerWorld.getName()));
-            if (worldEnabled) {
-                hasPlayersInEnabledWorlds = true;
-                break;
-            }
+        int warningSeconds = ConfigManager.isItemCleanerWarningEnabled()
+                ? Math.max(0, ConfigManager.getItemCleanerWarningTimeSeconds()) : 0;
+        long now = System.currentTimeMillis();
+        long running = cycleStartedAt.get();
+        if (running != 0 && now - running < CYCLE_TIMEOUT_MS + warningSeconds * 1000L
+                || !cycleStartedAt.compareAndSet(running, now)) {
+            return;
         }
 
-        if (ConfigManager.isItemCleanerWarningEnabled()) {
-            int warningSeconds = ConfigManager.getItemCleanerWarningTimeSeconds();
-            String warningMessageTemplate = ConfigManager.getItemCleanerWarningMessage();
-            String messageContent = warningMessageTemplate.replace("{seconds}", String.valueOf(warningSeconds));
-            String coloredMessage = MessageManager.color(messageContent);
-
-            if (hasPlayersInEnabledWorlds) {
-                // Only warn players in worlds where cleanup will actually happen
-                for (Player player : Bukkit.getOnlinePlayers()) {
-                    World playerWorld = player.getWorld();
-                    boolean worldEnabled = enabledWorlds.stream().anyMatch(
-                            w -> w.equalsIgnoreCase("all") || w.equalsIgnoreCase(playerWorld.getName()));
-                    if (worldEnabled) {
-                        player.sendMessage(coloredMessage);
+        Rules rules = new Rules();
+        RegionizedSweeper.sweep(configuredWorlds(), "item-count",
+                chunk -> countRemovable(chunk, rules, warningSeconds * 20),
+                result -> {
+                    if (result.getTotal() < Math.max(1, ConfigManager.getItemCleanerMinItems())) {
+                        cycleStartedAt.set(0);
+                    } else if (warningSeconds == 0) {
+                        cleanAndAnnounce();
+                    } else {
+                        broadcast(ConfigManager.getItemCleanerWarningMessage()
+                                .replace("{seconds}", String.valueOf(warningSeconds)));
+                        SchedulerWrapper.runTaskLater(ItemCleanerTask::cleanAndAnnounce, warningSeconds * 20L);
                     }
-                }
-            } else if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info(
-                        "[ItemCleanerTask] Skipping warning broadcast — no players in enabled worlds.");
+                });
+    }
+
+    private static void cleanAndAnnounce() {
+        if (!ConfigManager.isItemCleanerModuleEnabled()) {
+            cycleStartedAt.set(0);
+            return;
+        }
+        long start = System.currentTimeMillis();
+        clean(configuredWorlds(), result -> {
+            cycleStartedAt.set(0);
+            if (result.getRemoved() == 0) {
+                return;
             }
+            broadcast(ConfigManager.getItemCleanerCleanedMessage()
+                    .replace("{count}", String.valueOf(result.getRemoved())));
+            String trigger = EmergencyController.getInstance().getCurrentState()
+                    == EmergencyController.ServerState.NORMAL ? "auto" : "emergency";
+            ActionLogger.getInstance().log(ActionLogger.ActionType.ITEM_CLEARED_BULK, null, null,
+                    "Automatic cleanup cycle", result.getRemoved(), trigger, true,
+                    System.currentTimeMillis() - start);
+        });
+    }
 
-            // Schedule the actual cleanup to run after the warning period.
-            me.koyere.lagxpert.utils.SchedulerWrapper.runTaskLater(
-                    () -> performCleanupForAllWorlds(null, false, null),
-                    warningSeconds * 20L);
-
-        } else {
-            // No warning configured, perform cleanup immediately.
-            performCleanupForAllWorlds(null, false, null);
+    /** Sends a message to the players in the cleaned worlds. */
+    private static void broadcast(String message) {
+        if (message.isEmpty()) {
+            return;
+        }
+        String colored = MessageManager.color(message);
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (isWorldEnabled(player.getWorld())) {
+                player.sendMessage(colored);
+            }
         }
     }
 
+    // ─── On demand ──────────────────────────────────────────────────────
+
     /**
-     * Performs the item cleanup process for all configured worlds.
-     * This method is static and can be called by the scheduled task or manual commands.
+     * Clears items right now, without warning or broadcast.
      *
-     * @param actor The player who initiated the cleanup, or null if automatic.
-     * @return The total number of items removed.
+     * @param actorName  who asked for it, for the log
+     * @param worlds     worlds to clean, or null for the worlds in itemcleaner.yml
+     * @param onComplete receives the outcome on the main thread once every chunk was visited
      */
-    private static void performCleanupForAllWorlds(Player actor,
-                                                   boolean suppressReporting,
-                                                   java.util.function.IntConsumer onComplete) {
-        List<String> enabledWorlds = ConfigManager.getItemCleanerEnabledWorlds();
-
-        if (ConfigManager.isDebugEnabled() && actor == null) {
-            LagXpert.getInstance().getLogger().info("[LagXpert] ItemCleanerTask: Starting automatic cleanup cycle.");
-        }
-
-        List<World> targets = new java.util.ArrayList<>();
-        for (World world : Bukkit.getWorlds()) {
-            boolean isWorldEnabled = enabledWorlds.stream().anyMatch(
-                    w -> w.equalsIgnoreCase("all") || w.equalsIgnoreCase(world.getName()));
-            if (isWorldEnabled) {
-                targets.add(world);
+    public static void runManualCleanup(String actorName, List<World> worlds, Consumer<Result> onComplete) {
+        long start = System.currentTimeMillis();
+        clean(worlds == null ? configuredWorlds() : worlds, result -> {
+            if (result.getRemoved() > 0) {
+                LagXpert.getInstance().getLogger().info("Item cleanup by " + actorName + " removed "
+                        + result.getRemoved() + " item(s).");
+                ActionLogger.getInstance().log(ActionLogger.ActionType.MANUAL_CLEAR,
+                        worlds != null && worlds.size() == 1 ? worlds.get(0).getName() : null, null,
+                        "Item cleanup by " + actorName, result.getRemoved(), "player:" + actorName, true,
+                        System.currentTimeMillis() - start);
             }
-        }
+            if (onComplete != null) {
+                onComplete.accept(result);
+            }
+        });
+    }
 
-        // Swept per chunk rather than per world. A whole-world entity query cannot
-        // be performed safely on Folia, where each region owns its own chunks.
-        me.koyere.lagxpert.utils.RegionizedSweeper.sweep(
-                targets, "item-cleanup",
-                chunk -> clearItemsFromChunk(chunk, actor),
-                result -> reportCleanupResult(result.getTotal(), actor, suppressReporting, onComplete));
+    /** Clears the worlds configured in itemcleaner.yml. The total arrives on the main thread. */
+    public static void runManualCleanupAllWorlds(Player actor, IntConsumer onComplete) {
+        runManualCleanup(actor == null ? "CONSOLE" : actor.getName(), null, onlyRemoved(onComplete));
+    }
+
+    /** Clears one world, whether or not it is listed in itemcleaner.yml. */
+    public static void runManualCleanupForWorld(Player actor, World world, IntConsumer onComplete) {
+        runManualCleanup(actor == null ? "CONSOLE" : actor.getName(),
+                world == null ? Collections.emptyList() : Collections.singletonList(world),
+                onlyRemoved(onComplete));
     }
 
     /**
-     * Broadcasts, records and reports the outcome of a completed sweep.
-     *
-     * Split out because the sweep is asynchronous: this runs on the main thread
-     * once every chunk has been visited.
+     * Clears the configured worlds during an emergency, without the countdown. The
+     * caller is responsible for its own cooldown, messages and audit entry.
      */
-    private static void reportCleanupResult(int totalItemsRemoved, Player actor,
-                                            boolean suppressReporting,
-                                            java.util.function.IntConsumer onComplete) {
-        List<String> enabledWorlds = ConfigManager.getItemCleanerEnabledWorlds();
-
-        if (totalItemsRemoved > 0 && actor == null && !suppressReporting) {
-            String cleanedMessageTemplate = ConfigManager.getItemCleanerCleanedMessage();
-            String messageContent = cleanedMessageTemplate.replace("{count}", String.valueOf(totalItemsRemoved));
-            String coloredMessage = MessageManager.color(messageContent);
-
-            // Only broadcast to players in enabled worlds
-            for (Player p : Bukkit.getOnlinePlayers()) {
-                boolean worldEnabled = enabledWorlds.stream().anyMatch(
-                        w -> w.equalsIgnoreCase("all") || w.equalsIgnoreCase(p.getWorld().getName()));
-                if (worldEnabled) {
-                    p.sendMessage(coloredMessage);
-                }
-            }
+    public static void runForcedCleanup(String reason, IntConsumer onComplete) {
+        if (ConfigManager.isDebugEnabled()) {
+            LagXpert.getInstance().getLogger().info("Forced item cleanup (" + reason + ").");
         }
-
-        if (totalItemsRemoved > 0) {
-            AbyssTracker.itemAddedToAbyss(totalItemsRemoved);
-
-            // Log corrective action to audit trail. Skipped during a forced run,
-            // where the caller records a more detailed entry itself.
-            if (!suppressReporting) {
-                String triggeredBy = EmergencyController.getInstance().getCurrentState() !=
-                        EmergencyController.ServerState.NORMAL ? "emergency" : "auto";
-                ActionLogger.getInstance().log(
-                        ActionLogger.ActionType.ITEM_CLEARED_BULK,
-                        null, null,
-                        "Automatic cleanup cycle",
-                        totalItemsRemoved, triggeredBy, true, 0);
-            }
-        }
-
-        if (ConfigManager.isDebugEnabled() && actor == null && totalItemsRemoved > 0) {
-            LagXpert.getInstance().getLogger().info("[LagXpert] ItemCleanerTask: Automatic cleanup finished. Removed " + totalItemsRemoved + " items.");
-        }
-
-        if (onComplete != null) {
-            onComplete.accept(totalItemsRemoved);
-        }
+        clean(configuredWorlds(), onlyRemoved(onComplete));
     }
 
-    /**
-     * Clears dropped items from a single chunk.
-     *
-     * Chunk-scoped rather than world-scoped so the work can be dispatched to the
-     * thread that owns the chunk, which is the only form that is correct on Folia.
-     * Called from {@link me.koyere.lagxpert.utils.RegionizedSweeper}.
-     *
-     * @param chunk The chunk to clear items from.
-     * @param actor The player who initiated the cleanup (for Abyss context), or null if automatic.
-     * @return The number of items removed from this chunk.
-     */
-    private static int clearItemsFromChunk(org.bukkit.Chunk chunk, Player actor) {
-        int itemsRemovedInWorld = 0;
+    private static Consumer<Result> onlyRemoved(IntConsumer onComplete) {
+        return result -> {
+            if (onComplete != null) {
+                onComplete.accept(result.getRemoved());
+            }
+        };
+    }
 
-        // Get excluded items and convert to uppercase for case-insensitive comparison
-        Set<String> excludedItemsUpper = ConfigManager.getItemCleanerExcludedItems().stream()
-                .map(String::toUpperCase)
-                .collect(Collectors.toSet());
+    // ─── Sweeps ─────────────────────────────────────────────────────────
 
-        for (org.bukkit.entity.Entity entity : chunk.getEntities()) {
+    private static void clean(List<World> worlds, Consumer<Result> onComplete) {
+        Rules rules = new Rules();
+        AtomicInteger kept = new AtomicInteger();
+        Map<UUID, Integer> savedPerOwner = new ConcurrentHashMap<>();
+        RegionizedSweeper.sweep(worlds, "item-cleanup",
+                chunk -> cleanChunk(chunk, rules, kept, savedPerOwner),
+                result -> {
+                    AbyssManager.notifyOwners(savedPerOwner);
+                    onComplete.accept(new Result(result.getTotal(), kept.get()));
+                });
+    }
+
+    private static int countRemovable(Chunk chunk, Rules rules, int aheadTicks) {
+        int count = 0;
+        for (Entity entity : chunk.getEntities()) {
+            if (entity instanceof Item && rules.canRemove((Item) entity, aheadTicks)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** Runs on the thread that owns the chunk. */
+    private static int cleanChunk(Chunk chunk, Rules rules, AtomicInteger kept, Map<UUID, Integer> savedPerOwner) {
+        int removed = 0;
+        for (Entity entity : chunk.getEntities()) {
             if (!(entity instanceof Item)) {
                 continue;
             }
-            Item itemEntity = (Item) entity;
-            try {
-                ItemStack itemStack = itemEntity.getItemStack();
+            Item item = (Item) entity;
+            if (!rules.canRemove(item, 0)) {
+                kept.incrementAndGet();
+                continue;
+            }
+            ItemStack stack = item.getItemStack().clone();
+            UUID owner = RecentlyBrokenBlocksTracker.getOwner(item);
+            // Removed first: the item is never in the world and in the abyss at once.
+            item.remove();
+            removed++;
+            if (AbyssManager.add(owner, stack, chunk.getWorld().getName())) {
+                savedPerOwner.merge(owner, 1, Integer::sum);
+            }
+        }
+        return removed;
+    }
 
-                // Skip invalid items
-                if (itemStack == null || itemStack.getType().isAir()) {
-                    continue;
-                }
+    private static List<World> configuredWorlds() {
+        List<World> worlds = new ArrayList<>();
+        for (World world : Bukkit.getWorlds()) {
+            if (isWorldEnabled(world)) {
+                worlds.add(world);
+            }
+        }
+        return worlds;
+    }
 
-                // Check if item is excluded - FIXED: Compare material name properly
-                String materialName = itemStack.getType().name().toUpperCase();
-                if (excludedItemsUpper.contains(materialName)) {
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[ItemCleanerTask] Skipping excluded item: " + materialName);
-                    }
-                    continue;
-                }
+    private static boolean isWorldEnabled(World world) {
+        for (String name : ConfigManager.getItemCleanerEnabledWorlds()) {
+            if (name.equalsIgnoreCase("all") || name.equalsIgnoreCase(world.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-                // Skip items with custom names (often important)
-                if (itemStack.hasItemMeta() && itemStack.getItemMeta().hasDisplayName()) {
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[ItemCleanerTask] Skipping named item: " + itemStack.getItemMeta().getDisplayName());
-                    }
-                    continue;
-                }
+    // ─── What may be removed ────────────────────────────────────────────
 
-                // Skip items with custom lore (often important)
-                if (itemStack.hasItemMeta() && itemStack.getItemMeta().hasLore()) {
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[ItemCleanerTask] Skipping item with lore: " + materialName);
-                    }
-                    continue;
-                }
+    /** Settings of one sweep, read once so a reload cannot change them halfway. */
+    private static final class Rules {
+        private final Set<String> excluded = new HashSet<>();
+        private final int minAgeTicks = Math.max(0, ConfigManager.getItemCleanerMinAgeSeconds()) * 20;
+        private final boolean protectValuables = ConfigManager.isProtectValuableItems();
 
-                // Skip enchanted items (often valuable)
-                if (itemStack.hasItemMeta() && itemStack.getItemMeta().hasEnchants()) {
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[ItemCleanerTask] Skipping enchanted item: " + materialName);
-                    }
-                    continue;
-                }
-                
-                // ENHANCED: Check if this item is from a recently broken block (grace period)
-                if (RecentlyBrokenBlocksTracker.hasRecentlyBrokenBlock(itemEntity.getLocation())) {
-                    if (ConfigManager.isDebugEnabled()) {
-                        RecentlyBrokenBlocksTracker.BrokenBlockInfo blockInfo = 
-                            RecentlyBrokenBlocksTracker.getBrokenBlockInfo(itemEntity.getLocation());
-                        if (blockInfo != null) {
-                            long remainingMs = blockInfo.getRemainingGracePeriodMs();
-                            LagXpert.getInstance().getLogger().info(
-                                "[ItemCleanerTask] Skipping recently broken item: " + materialName + 
-                                " (grace period: " + (remainingMs / 1000) + "s remaining)"
-                            );
-                        }
-                    }
-                    continue;
-                }
-
-                // Check if Abyss is active before attempting to add items.
-                if (ConfigManager.isAbyssEnabled()) {
-                    if (actor != null) {
-                        AbyssManager.add(actor, itemStack);
-                    } else {
-                        // For automatic cleanup, try to find the item thrower
-                        try {
-                            if (itemEntity.getThrower() != null) {
-                                Player thrower = Bukkit.getPlayer(itemEntity.getThrower());
-                                if (thrower != null) {
-                                    AbyssManager.add(thrower, itemStack);
-                                } else {
-                                    // If thrower is offline, add to abyss with offline player info
-                                    AbyssManager.add(itemEntity);
-                                }
-                            } else {
-                                // No thrower info available, add to general abyss
-                                AbyssManager.add(itemEntity);
-                            }
-                        } catch (Exception e) {
-                            // If there's any issue with abyss, just continue with removal
-                            if (ConfigManager.isDebugEnabled()) {
-                                LagXpert.getInstance().getLogger().warning("[ItemCleanerTask] Failed to add item to abyss: " + e.getMessage());
-                            }
-                        }
-                    }
-                }
-
-                // Remove the item
-                itemEntity.remove();
-                itemsRemovedInWorld++;
-
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().info("[ItemCleanerTask] Removed item: " + materialName + " (x" + itemStack.getAmount() + ")");
-                }
-
-            } catch (Exception e) {
-                // Log the error but continue with other items
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().warning("[ItemCleanerTask] Error processing item entity: " + e.getMessage());
-                }
+        Rules() {
+            for (String name : ConfigManager.getItemCleanerExcludedItems()) {
+                excluded.add(name.toUpperCase(Locale.ROOT));
             }
         }
 
-        return itemsRemovedInWorld;
-    }
-
-    // --- Static utility methods for manual cleanup commands ---
-
-    /**
-     * Manually triggers item cleanup for all configured worlds.
-     * Intended for use by commands (e.g., /clearitems all).
-     *
-     * The sweep is spread across chunks and ticks, so the total is delivered
-     * through the callback rather than returned.
-     *
-     * @param actor      The player executing the command, or null for console.
-     * @param onComplete Receives the total removed, on the main thread. May be null.
-     */
-    public static void runManualCleanupAllWorlds(Player actor,
-                                                 java.util.function.IntConsumer onComplete) {
-        String actorName = (actor == null) ? "CONSOLE" : actor.getName();
-        LagXpert.getInstance().getLogger().info("[LagXpert] Manual cleanup of all worlds initiated by " + actorName);
-
-        // Manual runs report to the actor, so the automatic broadcast and the
-        // routine audit entry are suppressed to avoid duplicate messaging.
-        performCleanupForAllWorlds(actor, actor != null, onComplete);
-    }
-
-    /**
-     * Runs an immediate cleanup outside the normal schedule, skipping the
-     * countdown warning.
-     *
-     * Used by the EmergencyResponseCoordinator when the server state requests a
-     * forced cleanup. The countdown is intentionally skipped: announcing a
-     * ten-second warning while the server is already critical defeats the point.
-     *
-     * Callers are responsible for cooldown and re-entrancy control; this method
-     * additionally suppresses the "cleaned {count}" broadcast so an emergency
-     * sweep does not spam chat on top of the state-change alert.
-     *
-     * @param reason     Free-form reason recorded in the log line.
-     * @param onComplete Receives the total removed, on the main thread. May be null.
-     */
-    public static void runForcedCleanup(String reason,
-                                        java.util.function.IntConsumer onComplete) {
-        LagXpert.getInstance().getLogger().info(
-                "[ItemCleanerTask] Forced cleanup triggered (" + reason + ").");
-
-        performCleanupForAllWorlds(null, true, onComplete);
-    }
-
-    /**
-     * Manually triggers item cleanup for a specific world.
-     * Intended for use by commands (e.g., /clearitems &lt;world_name&gt;).
-     *
-     * @param actor      The player executing the command, or null for console.
-     * @param world      The specific world to clean items from.
-     * @param onComplete Receives the total removed, on the main thread. May be null.
-     */
-    public static void runManualCleanupForWorld(Player actor, World world,
-                                                java.util.function.IntConsumer onComplete) {
-        if (world == null) {
-            if (onComplete != null) {
-                onComplete.accept(0);
+        /** Cheap checks first; item meta is only read for the few stacks that have any. */
+        boolean canRemove(Item item, int aheadTicks) {
+            if (!item.isValid() || item.getTicksLived() + aheadTicks < minAgeTicks) {
+                return false;
             }
-            return;
+            if (isDisplayItem(item) || RecentlyBrokenBlocksTracker.isProtected(item, aheadTicks)
+                    || RecentlyBrokenBlocksTracker.hasForeignData(item)) {
+                return false;
+            }
+            ItemStack stack = item.getItemStack();
+            if (stack.getType().isAir() || excluded.contains(stack.getType().name())) {
+                return false;
+            }
+            return !(protectValuables && stack.hasItemMeta() && isValuable(stack.getItemMeta()));
         }
-        String actorName = (actor == null) ? "CONSOLE" : actor.getName();
-        LagXpert.getInstance().getLogger().info("[LagXpert] Manual cleanup of world '" + world.getName() + "' initiated by " + actorName);
+    }
 
-        me.koyere.lagxpert.utils.RegionizedSweeper.sweep(
-                java.util.Collections.singletonList(world), "item-cleanup:" + world.getName(),
-                chunk -> clearItemsFromChunk(chunk, actor),
-                result -> {
-                    int itemsRemoved = result.getTotal();
-                    if (itemsRemoved > 0) {
-                        AbyssTracker.itemAddedToAbyss(itemsRemoved);
-                    }
-                    if (onComplete != null) {
-                        onComplete.accept(itemsRemoved);
-                    }
-                });
+    /** Shop displays, holograms and other items that were put there on purpose. */
+    private static boolean isDisplayItem(Item item) {
+        return item.getPickupDelay() > DISPLAY_PICKUP_DELAY
+                || item.getCustomName() != null
+                || item.isCustomNameVisible()
+                || item.isInvulnerable()
+                || !item.hasGravity()
+                || item.isInsideVehicle()
+                || !item.getPassengers().isEmpty()
+                || !item.getScoreboardTags().isEmpty()
+                || Boolean.TRUE.equals(call(UNLIMITED_LIFETIME, item))
+                || Boolean.FALSE.equals(call(WILL_AGE, item));
+    }
+
+    /** Named, described, enchanted or filled items, and items another plugin put data on. */
+    private static boolean isValuable(ItemMeta meta) {
+        return meta != null && (meta.hasDisplayName() || meta.hasLore() || meta.hasEnchants()
+                || !meta.getPersistentDataContainer().isEmpty()
+                || meta instanceof EnchantmentStorageMeta && ((EnchantmentStorageMeta) meta).hasStoredEnchants()
+                || meta instanceof BlockStateMeta && ((BlockStateMeta) meta).hasBlockState()
+                || BUNDLE_HAS_ITEMS != null && BUNDLE_HAS_ITEMS.getDeclaringClass().isInstance(meta)
+                && Boolean.TRUE.equals(call(BUNDLE_HAS_ITEMS, meta)));
+    }
+
+    private static Method find(String owner, String name) {
+        try {
+            return find(Class.forName(owner), name);
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static Method find(Class<?> owner, String name) {
+        try {
+            return owner.getMethod(name);
+        } catch (NoSuchMethodException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static Object call(Method method, Object target) {
+        if (method == null) {
+            return null;
+        }
+        try {
+            return method.invoke(target);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
     }
 }

@@ -43,12 +43,16 @@ import java.util.function.Consumer;
 public final class RegionizedSweeper {
 
     /**
-     * Default number of chunks handled per tick on non-Folia platforms.
-     *
-     * Chosen to keep a batch well under a tick's budget even when chunks are
-     * entity-dense, while still finishing a few thousand chunks in seconds.
+     * Upper bound of chunks handled per tick. The time budget below usually ends
+     * a batch first; this keeps a batch bounded if the clock misbehaves.
      */
-    private static final int DEFAULT_BATCH_SIZE = 64;
+    private static final int DEFAULT_BATCH_SIZE = 256;
+
+    /** Main-thread time a sweep may use per tick: 4% of a 50 ms tick. */
+    private static final long TICK_BUDGET_NANOS = 2_000_000L;
+
+    /** Region tasks handed out per tick on Folia, so a sweep never floods the queues. */
+    private static final int FOLIA_DISPATCH_PER_TICK = 200;
 
     /**
      * Work performed on a single chunk.
@@ -135,7 +139,7 @@ public final class RegionizedSweeper {
                     }
                 } catch (Exception e) {
                     LagXpert.getInstance().getLogger().warning(
-                            "[RegionizedSweeper] Could not enumerate chunks in world '" +
+                            "Could not enumerate chunks in world '" +
                                     world.getName() + "' for " + name + ": " + e.getMessage());
                 }
             }
@@ -172,33 +176,40 @@ public final class RegionizedSweeper {
         final AtomicInteger skipped = new AtomicInteger(0);
         final int expected = chunks.size();
 
-        for (Chunk chunk : chunks) {
-            SchedulerWrapper.runTaskForChunk(chunk, () -> {
-                try {
-                    if (!chunk.isLoaded()) {
-                        skipped.incrementAndGet();
-                        return;
-                    }
-                    int handled = visitor.visit(chunk);
-                    if (handled > 0) {
-                        total.addAndGet(handled);
-                    }
-                    visited.incrementAndGet();
-                } catch (Exception e) {
+        dispatchFrom(0, chunks, chunk -> {
+            try {
+                if (!chunk.isLoaded() || !ServerCompat.areEntitiesLoaded(chunk)) {
                     skipped.incrementAndGet();
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().warning(
-                                "[RegionizedSweeper] " + name + " failed on chunk " +
-                                        chunk.getX() + "," + chunk.getZ() + ": " + e.getMessage());
-                    }
-                } finally {
-                    if (remaining.decrementAndGet() == 0) {
-                        finish(name, total.get(), visited.get(), skipped.get(),
-                                expected, startedAt, onComplete);
-                    }
+                    return;
                 }
-            });
+                total.addAndGet(Math.max(0, visitor.visit(chunk)));
+                visited.incrementAndGet();
+            } catch (Exception e) {
+                skipped.incrementAndGet();
+                logVisitFailure(name, chunk, e);
+            } finally {
+                if (remaining.decrementAndGet() == 0) {
+                    finish(name, total.get(), visited.get(), skipped.get(), expected, startedAt, onComplete);
+                }
+            }
+        });
+    }
+
+    private static void dispatchFrom(int start, List<Chunk> chunks, Consumer<Chunk> action) {
+        int end = Math.min(start + FOLIA_DISPATCH_PER_TICK, chunks.size());
+        for (int i = start; i < end; i++) {
+            Chunk chunk = chunks.get(i);
+            SchedulerWrapper.runTaskForChunk(chunk, () -> action.accept(chunk));
         }
+        if (end < chunks.size()) {
+            SchedulerWrapper.runTaskLater(() -> dispatchFrom(end, chunks, action), 1L);
+        }
+    }
+
+    private static void logVisitFailure(String name, Chunk chunk, Exception e) {
+        LagXpert.getInstance().getLogger().log(
+                ConfigManager.isDebugEnabled() ? java.util.logging.Level.WARNING : java.util.logging.Level.FINE,
+                name + " failed on chunk " + chunk.getX() + "," + chunk.getZ(), e);
     }
 
     /**
@@ -222,11 +233,14 @@ public final class RegionizedSweeper {
 
         step[0] = () -> {
             int end = Math.min(cursor[0] + batchSize, chunks.size());
+            long deadline = System.nanoTime() + TICK_BUDGET_NANOS;
+            int i = cursor[0];
 
-            for (int i = cursor[0]; i < end; i++) {
+            // At least one chunk per tick, then stop as soon as the budget is spent.
+            do {
                 Chunk chunk = chunks.get(i);
                 try {
-                    if (!chunk.isLoaded()) {
+                    if (!chunk.isLoaded() || !ServerCompat.areEntitiesLoaded(chunk)) {
                         skipped[0]++;
                         continue;
                     }
@@ -237,15 +251,11 @@ public final class RegionizedSweeper {
                     visited[0]++;
                 } catch (Exception e) {
                     skipped[0]++;
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().warning(
-                                "[RegionizedSweeper] " + name + " failed on chunk " +
-                                        chunk.getX() + "," + chunk.getZ() + ": " + e.getMessage());
-                    }
+                    logVisitFailure(name, chunk, e);
                 }
-            }
+            } while (++i < end && System.nanoTime() < deadline);
 
-            cursor[0] = end;
+            cursor[0] = i;
 
             if (cursor[0] >= chunks.size()) {
                 finish(name, total[0], visited[0], skipped[0], expected, startedAt, onComplete);
@@ -265,7 +275,7 @@ public final class RegionizedSweeper {
 
         if (ConfigManager.isDebugEnabled()) {
             LagXpert.getInstance().getLogger().info(
-                    "[RegionizedSweeper] " + name + " finished: " + total +
+                    "" + name + " finished: " + total +
                             " handled across " + visited + "/" + expected + " chunk(s), " +
                             skipped + " skipped, " + duration + "ms");
         }
@@ -273,12 +283,6 @@ public final class RegionizedSweeper {
         complete(onComplete, new SweepResult(total, visited, skipped, duration));
     }
 
-    /**
-     * Invokes the completion callback on the main/global thread.
-     *
-     * On Folia the last region task runs on a region thread, so the hop is
-     * required before the callback touches shared state or messages players.
-     */
     /**
      * Counts entities across the given worlds without ever reading a chunk from
      * the wrong thread.
@@ -297,6 +301,12 @@ public final class RegionizedSweeper {
                 result -> onComplete.accept(result.getTotal()));
     }
 
+    /**
+     * Invokes the completion callback on the main/global thread.
+     *
+     * On Folia the last region task runs on a region thread, so the hop is
+     * required before the callback touches shared state or messages players.
+     */
     private static void complete(Consumer<SweepResult> onComplete, SweepResult result) {
         if (onComplete == null) {
             return;
@@ -306,7 +316,7 @@ public final class RegionizedSweeper {
                 onComplete.accept(result);
             } catch (Exception e) {
                 LagXpert.getInstance().getLogger().warning(
-                        "[RegionizedSweeper] Completion callback failed: " + e.getMessage());
+                        "Completion callback failed: " + e.getMessage());
             }
         });
     }

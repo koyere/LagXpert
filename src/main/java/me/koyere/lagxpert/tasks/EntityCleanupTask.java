@@ -1,759 +1,445 @@
 package me.koyere.lagxpert.tasks;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
-
-import org.bukkit.Bukkit;
-import org.bukkit.Chunk;
-import org.bukkit.Location;
-import org.bukkit.World;
-import org.bukkit.entity.ArmorStand;
-import org.bukkit.entity.Boat;
-import org.bukkit.entity.Entity;
-import org.bukkit.entity.EntityType;
-import org.bukkit.entity.ItemFrame;
-import org.bukkit.entity.LivingEntity;
-import org.bukkit.entity.Minecart;
-import org.bukkit.entity.Player;
-import org.bukkit.entity.Tameable;
-import org.bukkit.entity.Vehicle;
-import org.bukkit.entity.Villager;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.scheduler.BukkitRunnable;
-
 import me.koyere.lagxpert.LagXpert;
 import me.koyere.lagxpert.system.ActionLogger;
 import me.koyere.lagxpert.system.AdaptiveThresholdEngine;
 import me.koyere.lagxpert.system.EmergencyController;
+import me.koyere.lagxpert.system.EntityProtection;
 import me.koyere.lagxpert.utils.ConfigManager;
 import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.RegionizedSweeper;
+import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.WorldBorder;
+import org.bukkit.entity.AbstractArrow;
+import org.bukkit.entity.ArmorStand;
+import org.bukkit.entity.Boat;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.ItemFrame;
+import org.bukkit.entity.Minecart;
+import org.bukkit.entity.Mob;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.Trident;
+import org.bukkit.inventory.EntityEquipment;
+import org.bukkit.inventory.ItemStack;
+
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntConsumer;
 
 /**
- * Comprehensive entity cleanup task that removes various types of problematic entities
- * to improve server performance. Includes detection and removal of invalid entities,
- * duplicates, abandoned vehicles, and entities outside world borders.
- * Fixed protection logic for named entities, tamed animals, and other important entities.
+ * Removes entities that are broken, out of reach, or piled up in one chunk.
+ *
+ * Boats and minecarts are not handled here: VehicleManager owns them. Dropped items
+ * belong to ItemCleanerTask, and the mob limit to SmartMobManager.
  */
-public class EntityCleanupTask extends BukkitRunnable {
+public class EntityCleanupTask implements Runnable {
 
-    // Statistics tracking
-    private static final AtomicInteger totalEntitiesRemoved = new AtomicInteger(0);
-    private static final AtomicInteger invalidEntitiesRemoved = new AtomicInteger(0);
-    private static final AtomicInteger duplicateEntitiesRemoved = new AtomicInteger(0);
-    private static final AtomicInteger abandonedVehiclesRemoved = new AtomicInteger(0);
-    private static final AtomicInteger emptyContainersRemoved = new AtomicInteger(0);
-    private static final AtomicInteger outOfBoundsEntitiesRemoved = new AtomicInteger(0);
-    private static final AtomicInteger overpopulatedChunksTrimmed = new AtomicInteger(0);
+    /** A sweep that has not finished after this long is considered lost. */
+    private static final long SWEEP_STALE_MS = 600_000L;
 
+    /** The game itself removes what falls below the world, so whatever is this deep is stuck. */
+    private static final int VOID_DEPTH = 128;
+
+    /** Two mobs that merely spawned together have moved apart after this many ticks. */
+    private static final int DUPLICATE_MIN_AGE_TICKS = 200;
+
+    /** Leaves shooters a few seconds to collect their arrows. */
+    private static final int ARROW_MIN_AGE_TICKS = 200;
+
+    private static final Method MIN_HEIGHT = findMinHeight();
+
+    private static final AtomicInteger totalRemoved = new AtomicInteger();
+    private static final AtomicInteger invalidRemoved = new AtomicInteger();
+    private static final AtomicInteger duplicatesRemoved = new AtomicInteger();
+    private static final AtomicInteger emptyHoldersRemoved = new AtomicInteger();
+    private static final AtomicInteger outOfBoundsRemoved = new AtomicInteger();
+    private static final AtomicInteger overflowRemoved = new AtomicInteger();
+    private static final AtomicInteger chunksTrimmed = new AtomicInteger();
+
+    private static final AtomicLong sweepStartedAt = new AtomicLong();
+    private static volatile String lastCrowdedReport = "";
+
+    /** Scheduled cycle. Skipped while the previous one is still running. */
     @Override
     public void run() {
-        if (!ConfigManager.isEntityCleanupEnabled()) {
+        long now = System.currentTimeMillis();
+        long startedAt = sweepStartedAt.get();
+        if (startedAt != 0L && now - startedAt < SWEEP_STALE_MS) {
             return;
         }
-
-        if (ConfigManager.isDebugEnabled()) {
-            LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Starting entity cleanup cycle...");
-        }
-
-        sweep(null);
+        sweepStartedAt.set(now);
+        sweep(removed -> sweepStartedAt.set(0L));
     }
 
     /**
      * Runs a full cleanup cycle across every enabled world.
      *
-     * Work is dispatched per chunk rather than per world: a whole-world entity
-     * query cannot be performed safely on Folia, where each region owns its own
-     * chunks and entities. On Spigot and Paper the same dispatch spreads the work
-     * across ticks, which turns one stalling tick into several short ones.
-     *
-     * @param onComplete Receives the total removed, on the main thread. May be null.
+     * @param onComplete receives the number of entities really removed, on the
+     *                   global thread. May be null.
      */
-    public static void sweep(java.util.function.IntConsumer onComplete) {
+    public static void sweep(IntConsumer onComplete) {
         if (!ConfigManager.isEntityCleanupEnabled()) {
             if (onComplete != null) {
                 onComplete.accept(0);
             }
             return;
         }
-
-        if (ConfigManager.isDebugEnabled()) {
-            LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Starting entity cleanup cycle...");
-        }
-
-        List<World> targets = new ArrayList<>();
+        List<World> worlds = new ArrayList<>();
         for (World world : Bukkit.getWorlds()) {
             if (isWorldEnabled(world)) {
-                targets.add(world);
+                worlds.add(world);
             }
         }
-
-        // Budget shared across the whole cycle so a single sweep cannot remove an
-        // unbounded number of entities regardless of how many chunks are loaded.
-        AtomicInteger budget = new AtomicInteger(Math.max(1, ConfigManager.getMaxEntitiesPerCycle()));
-
-        me.koyere.lagxpert.utils.RegionizedSweeper.sweep(
-                targets, "entity-cleanup",
-                chunk -> {
-                    if (budget.get() <= 0) {
-                        return 0;
-                    }
-                    int removed = cleanupChunkEntities(chunk, budget);
-                    removed += trimOverpopulatedChunk(chunk, budget);
-                    return removed;
-                },
-                result -> reportSweep(result.getTotal(), result.getDurationMs(), onComplete));
-    }
-
-    /**
-     * Broadcasts, records and reports the outcome of a completed cycle.
-     * Runs on the main thread after every chunk has been visited.
-     */
-    private static void reportSweep(int totalCleaned, long duration,
-                                    java.util.function.IntConsumer onComplete) {
-        totalEntitiesRemoved.addAndGet(totalCleaned);
-
-        // Broadcast completion message if enabled and threshold is met
-        if (ConfigManager.shouldBroadcastEntityCleanupCompletion() &&
-                totalCleaned >= ConfigManager.getEntityCleanupBroadcastThreshold()) {
-            String message = MessageManager.color(
-                    ConfigManager.getEntityCleanupCompleteMessage()
-                    .replace("{count}", String.valueOf(totalCleaned)));
-            Bukkit.broadcastMessage(message);
-        }
-
-        // Log corrective action to audit trail
-        if (totalCleaned > 0) {
-            String triggeredBy = EmergencyController.getInstance().getCurrentState() !=
-                    EmergencyController.ServerState.NORMAL ? "emergency" : "auto";
-            ActionLogger.getInstance().log(
-                    ActionLogger.ActionType.ENTITY_CLEANED_BULK,
-                    null, null,
-                    "Duration: " + duration + "ms",
-                    totalCleaned, triggeredBy, true, duration);
-        }
-
-        if (ConfigManager.isDebugEnabled() || totalCleaned > 0) {
-            LagXpert.getInstance().getLogger().info(
-                    "[EntityCleanupTask] Cleanup completed in " + duration + "ms. " +
-                            "Removed: " + totalCleaned + " entities"
-            );
-        }
-
-        if (onComplete != null) {
-            onComplete.accept(totalCleaned);
-        }
-    }
-
-    /**
-     * Trims chunks whose total entity count exceeds the configured per-chunk
-     * ceiling from {@code entity-cleanup.advanced.max-entities-per-chunk}.
-     *
-     * The ordinary cleanup above only removes entities that are individually
-     * defective (invalid, out of bounds, abandoned, empty). That leaves the case
-     * where thousands of perfectly valid entities pile into one chunk and stall
-     * the server. This pass handles exactly that case.
-     *
-     * The ceiling is scaled by the adaptive engine's ENTITIES sensitivity, so a
-     * degraded server trims more aggressively than a healthy one.
-     *
-     * Protected entities (named, tamed, leashed, ridden, persistent, plugin-created,
-     * villagers with trades, and configured protected types) are never removed, so a
-     * chunk legitimately full of protected entities is left alone rather than
-     * repeatedly retried.
-     *
-     * @return number of entities removed.
-     */
-    private static int trimOverpopulatedChunk(Chunk chunk, AtomicInteger budget) {
-        World world = chunk.getWorld();
-
-        // World-aware: a nether or end template can set a stricter ceiling than the
-        // global default without affecting the overworld.
-        int configuredCeiling = ConfigManager.getMaxEntitiesPerChunk(world);
-        if (configuredCeiling <= 0) {
-            return 0; // Feature disabled.
-        }
-
-        int ceiling = AdaptiveThresholdEngine.getInstance().getEffectiveLimit(
-                AdaptiveThresholdEngine.LimitCategory.ENTITIES, configuredCeiling);
-
-        Entity[] entities;
-        try {
-            entities = chunk.getEntities();
-        } catch (Exception e) {
-            return 0;
-        }
-
-        if (entities.length <= ceiling) {
-            return 0;
-        }
-
-        int excess = entities.length - ceiling;
-        int removedHere = 0;
-
-        for (Entity entity : entities) {
-            if (removedHere >= excess || budget.get() <= 0) {
-                break;
-            }
-            // Never touch players, and honor every existing protection rule.
-            if (entity instanceof Player || shouldSkipEntity(entity)) {
-                continue;
-            }
+        Cycle cycle = new Cycle();
+        RegionizedSweeper.sweep(worlds, "entity-cleanup", cycle::cleanChunk, result -> {
             try {
-                entity.remove();
-                removedHere++;
-                budget.decrementAndGet();
-            } catch (Exception e) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().warning(
-                            "[EntityCleanupTask] Failed to remove overflow entity: " + e.getMessage());
+                cycle.report(result.getTotal(), result.getDurationMs());
+            } finally {
+                if (onComplete != null) {
+                    onComplete.accept(result.getTotal());
                 }
             }
-        }
-
-        if (removedHere > 0) {
-            overpopulatedChunksTrimmed.incrementAndGet();
-
-            String chunkKey = world.getName() + "_" + chunk.getX() + "_" + chunk.getZ();
-            ActionLogger.getInstance().log(
-                    ActionLogger.ActionType.ENTITY_CLEANED_BULK,
-                    world.getName(),
-                    chunkKey,
-                    "Chunk over entity ceiling: " + entities.length + " > " + ceiling +
-                            (ceiling != configuredCeiling ? " (adaptive, configured " + configuredCeiling + ")" : ""),
-                    removedHere,
-                    EmergencyController.getInstance().getCurrentState() !=
-                            EmergencyController.ServerState.NORMAL ? "emergency" : "auto",
-                    true, 0);
-
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info(
-                        "[EntityCleanupTask] Trimmed " + removedHere + " entities from overpopulated chunk " +
-                                chunkKey + " (was " + entities.length + ", ceiling " + ceiling + ")");
-            }
-        }
-
-        return removedHere;
+        });
     }
 
-    /**
-     * Performs comprehensive entity cleanup for a single chunk.
-     *
-     * Chunk-scoped rather than world-scoped so the work can be dispatched to the
-     * thread that owns the chunk, which is the only form that is correct on Folia.
-     *
-     * Duplicate detection is unaffected in practice: duplicates are grouped by
-     * rounded location within the configured radius (1 block by default), so
-     * co-located entities fall in the same chunk. Only a pair straddling a chunk
-     * border can be missed, and it will be caught the next cycle if either moves.
-     *
-     * @param chunk  the chunk to clean, owned by the calling thread
-     * @param budget shared remaining-removals budget for the whole cycle
-     * @return number of entities removed from this chunk
-     */
-    private static int cleanupChunkEntities(Chunk chunk, AtomicInteger budget) {
-        int removedCount = 0;
-        List<Entity> allEntities;
-        try {
-            allEntities = new ArrayList<>(Arrays.asList(chunk.getEntities()));
-        } catch (Exception e) {
-            return 0;
-        }
-
-        if (allEntities.isEmpty()) {
-            return 0;
-        }
-
-        // Group entities by location for duplicate detection
-        Map<String, List<Entity>> entitiesByLocation = new HashMap<>();
-        List<Entity> entitiesToRemove = new ArrayList<>();
-
-        for (Entity entity : allEntities) {
-            try {
-                // FIXED: Skip entities that should be protected - check this FIRST
-                if (shouldSkipEntity(entity)) {
-                    continue;
-                }
-
-                // Check for invalid/corrupted entities
-                if (ConfigManager.shouldCleanupInvalidEntities() && isInvalidEntity(entity)) {
-                    entitiesToRemove.add(entity);
-                    invalidEntitiesRemoved.incrementAndGet();
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Marking invalid entity for removal: " + entity.getType());
-                    }
-                    continue;
-                }
-
-                // Check if entity is outside world border
-                if (ConfigManager.shouldCleanupOutOfBoundsEntities() && isOutsideWorldBorder(entity)) {
-                    entitiesToRemove.add(entity);
-                    outOfBoundsEntitiesRemoved.incrementAndGet();
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Marking out-of-bounds entity for removal: " + entity.getType());
-                    }
-                    continue;
-                }
-
-                // Check for abandoned vehicles
-                if (ConfigManager.shouldCleanupAbandonedVehicles() && isAbandonedVehicle(entity)) {
-                    entitiesToRemove.add(entity);
-                    abandonedVehiclesRemoved.incrementAndGet();
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Marking abandoned vehicle for removal: " + entity.getType());
-                    }
-                    continue;
-                }
-
-                // Check for empty item frames and armor stands
-                if (isEmptyContainer(entity)) {
-                    entitiesToRemove.add(entity);
-                    emptyContainersRemoved.incrementAndGet();
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Marking empty container for removal: " + entity.getType());
-                    }
-                    continue;
-                }
-
-                // Group for duplicate detection only if enabled
-                if (ConfigManager.shouldCleanupDuplicateEntities()) {
-                    String locationKey = getLocationKey(entity.getLocation());
-                    entitiesByLocation.computeIfAbsent(locationKey, k -> new ArrayList<>()).add(entity);
-                }
-
-            } catch (Exception e) {
-                // Entity might be corrupted, remove it if invalid entity cleanup is enabled
-                if (ConfigManager.shouldCleanupInvalidEntities()) {
-                    entitiesToRemove.add(entity);
-                    invalidEntitiesRemoved.incrementAndGet();
-                }
-
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().warning(
-                            "[EntityCleanupTask] Exception while processing entity: " + e.getMessage()
-                    );
-                }
-            }
-        }
-
-        // Detect and mark duplicates only if enabled
-        if (ConfigManager.shouldCleanupDuplicateEntities()) {
-            for (List<Entity> locationGroup : entitiesByLocation.values()) {
-                if (locationGroup.size() > 1) {
-                    removedCount += removeDuplicateEntities(locationGroup, entitiesToRemove);
-                }
-            }
-        }
-
-        // Remove marked entities, respecting the cycle-wide budget
-        for (Entity entity : entitiesToRemove) {
-            if (budget.get() <= 0) {
-                break;
-            }
-            try {
-                if (entity.isValid()) {
-                    entity.remove();
-                    removedCount++;
-                    budget.decrementAndGet();
-
-                    if (ConfigManager.isDebugEnabled()) {
-                        LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Removed entity: " + entity.getType() + " at " + entity.getLocation());
-                    }
-                }
-            } catch (Exception e) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().warning(
-                            "[EntityCleanupTask] Failed to remove entity: " + e.getMessage()
-                    );
-                }
-            }
-        }
-
-        return removedCount;
-    }
-
-    /**
-     * Determines if an entity should be skipped during cleanup.
-     * FIXED: Proper protection logic with configuration support.
-     */
-    private static boolean shouldSkipEntity(Entity entity) {
-        // Never remove players
-        if (entity instanceof Player) {
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping player: " + entity.getName());
-            }
-            return true;
-        }
-
-        // Check if entity type is in protected list
-        List<String> protectedTypes = ConfigManager.getProtectedEntityTypes();
-        String entityTypeName = entity.getType().name().toUpperCase();
-        if (protectedTypes.stream().anyMatch(type -> type.equalsIgnoreCase(entityTypeName))) {
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping protected entity type: " + entityTypeName);
-            }
-            return true;
-        }
-
-        // FIXED: Skip entities with custom names if configured (and they actually have names)
-        if (ConfigManager.shouldSkipNamedEntities()) {
-            String customName = entity.getCustomName();
-            if (customName != null && !customName.trim().isEmpty()) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping named entity: " + customName + " (" + entity.getType() + ")");
-                }
-                return true;
-            }
-        }
-
-        // FIXED: Skip tamed animals if configured (and they are actually tamed)
-        if (ConfigManager.shouldSkipTamedAnimals() && entity instanceof Tameable) {
-            Tameable tameable = (Tameable) entity;
-            if (tameable.isTamed()) {
-                if (ConfigManager.isDebugEnabled()) {
-                    String ownerName = tameable.getOwner() != null ? tameable.getOwner().getName() : "Unknown";
-                    LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping tamed animal: " + entity.getType() + " owned by " + ownerName);
-                }
-                return true;
-            }
-        }
-
-        // FIXED: Skip leashed entities if configured (and they are actually leashed)
-        if (ConfigManager.shouldSkipLeashedEntities() && entity instanceof LivingEntity) {
-            LivingEntity living = (LivingEntity) entity;
-            if (living.isLeashed()) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping leashed entity: " + entity.getType());
-                }
-                return true;
-            }
-        }
-
-        // Skip entities in vehicles or with passengers
-        if (entity.getVehicle() != null || !entity.getPassengers().isEmpty()) {
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping entity with vehicle/passengers: " + entity.getType());
-            }
-            return true;
-        }
-
-        // Skip persistent entities (those that don't despawn naturally)
-        if (entity instanceof LivingEntity) {
-            LivingEntity living = (LivingEntity) entity;
-            if (!living.getRemoveWhenFarAway()) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping persistent entity: " + entity.getType());
-                }
-                return true;
-            }
-        }
-
-        // Skip entities with special AI or goals (villagers with trades, etc.)
-        if (entity instanceof Villager) {
-            Villager villager = (Villager) entity;
-            if (villager.getRecipes().size() > 0) {
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping villager with trades");
-                }
-                return true;
-            }
-        }
-
-        // Skip entities created by plugins (have custom metadata)
-        if (!entity.getMetadata("plugin-created").isEmpty()) {
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info("[EntityCleanupTask] Skipping plugin-created entity: " + entity.getType());
-            }
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * Checks if an entity is invalid or corrupted.
-     */
-    private static boolean isInvalidEntity(Entity entity) {
-        try {
-            // Basic validity checks
-            if (!entity.isValid()) {
-                return true;
-            }
-
-            // Check if entity has a valid location
-            Location loc = entity.getLocation();
-            if (loc == null || loc.getWorld() == null) {
-                return true;
-            }
-
-            // Check for NaN or infinite coordinates
-            if (Double.isNaN(loc.getX()) || Double.isNaN(loc.getY()) || Double.isNaN(loc.getZ()) ||
-                    Double.isInfinite(loc.getX()) || Double.isInfinite(loc.getY()) || Double.isInfinite(loc.getZ())) {
-                return true;
-            }
-
-            // Check if entity type is valid
-            if (entity.getType() == null) {
-                return true;
-            }
-
-            // Check for entities at invalid Y coordinates (below bedrock or above build limit)
-            if (loc.getY() < -100 || loc.getY() > 1000) {
-                return true;
-            }
-
-        } catch (Exception e) {
-            // Any exception during checking means the entity is likely corrupted
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * Checks if an entity is outside the world border.
-     */
-    private static boolean isOutsideWorldBorder(Entity entity) {
-        try {
-            World world = entity.getWorld();
-            if (world == null) {
-                return true;
-            }
-
-            org.bukkit.WorldBorder border = world.getWorldBorder();
-            Location center = border.getCenter();
-            double size = border.getSize() / 2.0;
-
-            Location entityLoc = entity.getLocation();
-            double distanceX = Math.abs(entityLoc.getX() - center.getX());
-            double distanceZ = Math.abs(entityLoc.getZ() - center.getZ());
-
-            return distanceX > size || distanceZ > size;
-
-        } catch (Exception e) {
-            return false; // If we can't check, assume it's fine
-        }
-    }
-
-    /**
-     * Checks if a vehicle has been abandoned for too long.
-     */
-    private static boolean isAbandonedVehicle(Entity entity) {
-        if (!(entity instanceof Vehicle)) {
-            return false;
-        }
-
-        // Don't remove vehicles with passengers
-        if (!entity.getPassengers().isEmpty()) {
-            return false;
-        }
-
-        // Check if there are players nearby who might use it
-        if (entity instanceof Boat || entity instanceof Minecart) {
-            List<Entity> nearbyEntities = entity.getNearbyEntities(50, 50, 50);
-            boolean hasNearbyPlayers = nearbyEntities.stream().anyMatch(e -> e instanceof Player);
-
-            if (!hasNearbyPlayers) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Checks if an item frame or armor stand is empty and should be removed.
-     */
-    private static boolean isEmptyContainer(Entity entity) {
-        if (entity instanceof ItemFrame) {
-            if (!ConfigManager.shouldCleanupEmptyItemFrames()) {
-                return false;
-            }
-            ItemFrame frame = (ItemFrame) entity;
-            ItemStack item = frame.getItem();
-            return item == null || item.getType().isAir();
-        }
-
-        if (entity instanceof ArmorStand) {
-            if (!ConfigManager.shouldCleanupEmptyArmorStands()) {
-                return false;
-            }
-            ArmorStand stand = (ArmorStand) entity;
-
-            // Check if armor stand has any equipment
-            boolean hasEquipment = false;
-
-            // Check main hand
-            ItemStack mainHand = stand.getItemInHand();
-            hasEquipment |= mainHand != null && !mainHand.getType().isAir();
-
-            // Check armor pieces
-            hasEquipment |= stand.getHelmet() != null && !stand.getHelmet().getType().isAir();
-            hasEquipment |= stand.getChestplate() != null && !stand.getChestplate().getType().isAir();
-            hasEquipment |= stand.getLeggings() != null && !stand.getLeggings().getType().isAir();
-            hasEquipment |= stand.getBoots() != null && !stand.getBoots().getType().isAir();
-
-            return !hasEquipment;
-        }
-
-        return false;
-    }
-
-    /**
-     * Removes duplicate entities from a group, keeping the most appropriate one.
-     */
-    private static int removeDuplicateEntities(List<Entity> entities, List<Entity> entitiesToRemove) {
-        if (entities.size() <= 1) {
-            return 0;
-        }
-
-        // Group by entity type
-        Map<EntityType, List<Entity>> byType = new HashMap<>();
-        for (Entity entity : entities) {
-            byType.computeIfAbsent(entity.getType(), k -> new ArrayList<>()).add(entity);
-        }
-
-        int markedForRemoval = 0;
-
-        for (Map.Entry<EntityType, List<Entity>> entry : byType.entrySet()) {
-            List<Entity> typeGroup = entry.getValue();
-            if (typeGroup.size() > 1) {
-                // Sort by preference: keep named entities, tamed entities, entities with equipment, etc.
-                typeGroup.sort((e1, e2) -> {
-                    // Prefer named entities
-                    boolean e1HasName = e1.getCustomName() != null && !e1.getCustomName().trim().isEmpty();
-                    boolean e2HasName = e2.getCustomName() != null && !e2.getCustomName().trim().isEmpty();
-                    if (e1HasName && !e2HasName) return -1;
-                    if (!e1HasName && e2HasName) return 1;
-
-                    // Prefer tamed entities
-                    boolean e1Tamed = e1 instanceof Tameable && ((Tameable) e1).isTamed();
-                    boolean e2Tamed = e2 instanceof Tameable && ((Tameable) e2).isTamed();
-                    if (e1Tamed && !e2Tamed) return -1;
-                    if (!e1Tamed && e2Tamed) return 1;
-
-                    // Prefer entities with equipment
-                    if (e1 instanceof LivingEntity && e2 instanceof LivingEntity) {
-                        LivingEntity l1 = (LivingEntity) e1;
-                        LivingEntity l2 = (LivingEntity) e2;
-
-                        boolean e1HasEquipment = l1.getEquipment() != null &&
-                                (hasValidItem(l1.getEquipment().getItemInMainHand()) ||
-                                        hasValidItem(l1.getEquipment().getHelmet()) ||
-                                        hasValidItem(l1.getEquipment().getChestplate()) ||
-                                        hasValidItem(l1.getEquipment().getLeggings()) ||
-                                        hasValidItem(l1.getEquipment().getBoots()));
-
-                        boolean e2HasEquipment = l2.getEquipment() != null &&
-                                (hasValidItem(l2.getEquipment().getItemInMainHand()) ||
-                                        hasValidItem(l2.getEquipment().getHelmet()) ||
-                                        hasValidItem(l2.getEquipment().getChestplate()) ||
-                                        hasValidItem(l2.getEquipment().getLeggings()) ||
-                                        hasValidItem(l2.getEquipment().getBoots()));
-
-                        if (e1HasEquipment && !e2HasEquipment) return -1;
-                        if (!e1HasEquipment && e2HasEquipment) return 1;
-                    }
-
-                    return 0;
-                });
-
-                // Keep the first (most preferred) entity, remove the rest
-                for (int i = 1; i < typeGroup.size(); i++) {
-                    entitiesToRemove.add(typeGroup.get(i));
-                    markedForRemoval++;
-                    duplicateEntitiesRemoved.incrementAndGet();
-                }
-            }
-        }
-
-        return markedForRemoval;
-    }
-
-    /**
-     * Helper method to check if an ItemStack is valid and not air.
-     */
-    private static boolean hasValidItem(ItemStack item) {
-        return item != null && !item.getType().isAir();
-    }
-
-    /**
-     * Generates a location key for grouping nearby entities.
-     */
-    private static String getLocationKey(Location location) {
-        if (location == null || location.getWorld() == null) {
-            return "invalid";
-        }
-
-        // Use configured radius for duplicate detection
-        double radius = ConfigManager.getDuplicateDetectionRadius();
-
-        // Round to radius precision for grouping
-        int x = (int) Math.round(location.getX() / radius) * (int) radius;
-        int y = (int) Math.round(location.getY() / radius) * (int) radius;
-        int z = (int) Math.round(location.getZ() / radius) * (int) radius;
-
-        return location.getWorld().getName() + "_" + x + "_" + y + "_" + z;
-    }
-
-    /**
-     * Checks if cleanup is enabled for a specific world.
-     */
-    private static boolean isWorldEnabled(World world) {
-        // Check blacklisted worlds first
-        List<String> blacklistedWorlds = ConfigManager.getBlacklistedWorlds();
-        if (blacklistedWorlds.stream().anyMatch(w -> w.equalsIgnoreCase(world.getName()))) {
-            return false;
-        }
-
-        // Check enabled worlds
-        List<String> enabledWorlds = ConfigManager.getEntityCleanupEnabledWorlds();
-        return enabledWorlds.stream().anyMatch(w ->
-                w.equalsIgnoreCase("all") || w.equalsIgnoreCase(world.getName())
-        );
-    }
-
-    /**
-     * Gets comprehensive cleanup statistics.
-     */
-    public static Map<String, Object> getStatistics() {
-        Map<String, Object> stats = new HashMap<>();
-        stats.put("total_entities_removed", totalEntitiesRemoved.get());
-        stats.put("invalid_entities_removed", invalidEntitiesRemoved.get());
-        stats.put("duplicate_entities_removed", duplicateEntitiesRemoved.get());
-        stats.put("abandoned_vehicles_removed", abandonedVehiclesRemoved.get());
-        stats.put("empty_containers_removed", emptyContainersRemoved.get());
-        stats.put("out_of_bounds_entities_removed", outOfBoundsEntitiesRemoved.get());
-        stats.put("overpopulated_chunks_trimmed", overpopulatedChunksTrimmed.get());
-        return stats;
-    }
-
-    /**
-     * Runs a cleanup cycle on demand.
-     *
-     * Superseded by {@link #sweep(java.util.function.IntConsumer)}, which is what
-     * callers should use. The old {@code runImmediate()} form was removed because
-     * it measured the delta of a shared static counter around an operation that is
-     * now asynchronous, so its return value was meaningless and it double-counted
-     * anything the scheduled cycle removed concurrently.
-     */
-    public static void runImmediate(java.util.function.IntConsumer onComplete) {
+    /** Same as {@link #sweep(IntConsumer)}. */
+    public static void runImmediate(IntConsumer onComplete) {
         sweep(onComplete);
     }
 
-    /**
-     * Resets all statistics counters.
-     */
+    private static boolean isWorldEnabled(World world) {
+        for (String name : ConfigManager.getBlacklistedWorlds()) {
+            if (name.equalsIgnoreCase(world.getName())) {
+                return false;
+            }
+        }
+        for (String name : ConfigManager.getEntityCleanupEnabledWorlds()) {
+            if (name.equalsIgnoreCase("all") || name.equalsIgnoreCase(world.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ─── Statistics ─────────────────────────────────────────────────────
+
+    public static Map<String, Object> getStatistics() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put("total_entities_removed", totalRemoved.get());
+        stats.put("invalid_entities_removed", invalidRemoved.get());
+        stats.put("duplicate_entities_removed", duplicatesRemoved.get());
+        stats.put("empty_containers_removed", emptyHoldersRemoved.get());
+        stats.put("out_of_bounds_entities_removed", outOfBoundsRemoved.get());
+        stats.put("overflow_entities_removed", overflowRemoved.get());
+        stats.put("overpopulated_chunks_trimmed", chunksTrimmed.get());
+        return stats;
+    }
+
     public static void resetStatistics() {
-        totalEntitiesRemoved.set(0);
-        invalidEntitiesRemoved.set(0);
-        duplicateEntitiesRemoved.set(0);
-        abandonedVehiclesRemoved.set(0);
-        emptyContainersRemoved.set(0);
-        outOfBoundsEntitiesRemoved.set(0);
-        overpopulatedChunksTrimmed.set(0);
+        totalRemoved.set(0);
+        invalidRemoved.set(0);
+        duplicatesRemoved.set(0);
+        emptyHoldersRemoved.set(0);
+        outOfBoundsRemoved.set(0);
+        overflowRemoved.set(0);
+        chunksTrimmed.set(0);
+    }
+
+    // ─── One cycle ──────────────────────────────────────────────────────
+
+    /** State of one cycle. Chunks may be visited by several region threads at once. */
+    private static final class Cycle {
+        private final AtomicInteger budget = new AtomicInteger(Math.max(1, ConfigManager.getMaxEntitiesPerCycle()));
+        private final AtomicInteger trimmed = new AtomicInteger();
+        private final Set<String> protectedTypes = new HashSet<>();
+        private int crowdedChunks;
+        private int crowdedWorst;
+        private String crowdedPlace = "";
+
+        Cycle() {
+            for (String type : ConfigManager.getProtectedEntityTypes()) {
+                protectedTypes.add(type.trim().toUpperCase(Locale.ROOT));
+            }
+        }
+
+        int cleanChunk(Chunk chunk) {
+            if (budget.get() <= 0) {
+                return 0;
+            }
+            Entity[] entities = EntityProtection.loadedEntities(chunk);
+            if (entities.length == 0) {
+                return 0;
+            }
+
+            World world = chunk.getWorld();
+            WorldBorder border = ConfigManager.shouldCleanupOutOfBoundsEntities() ? world.getWorldBorder() : null;
+            Location borderCenter = border == null ? null : border.getCenter();
+            double borderRadius = border == null ? 0 : border.getSize() / 2.0;
+            double voidLevel = minHeight(world) - VOID_DEPTH;
+
+            int removed = 0;
+            int present = 0;
+            List<Entity> kept = new ArrayList<>(entities.length);
+            Location location = new Location(null, 0, 0, 0);
+            for (Entity entity : entities) {
+                if (entity instanceof Player || !entity.isValid()) {
+                    continue;
+                }
+                present++;
+                if (isProtected(entity)) {
+                    continue;
+                }
+                entity.getLocation(location);
+                if (ConfigManager.shouldCleanupInvalidEntities() && isBroken(location, voidLevel)) {
+                    removed += remove(entity, invalidRemoved, "invalid position");
+                } else if (border != null && isOutside(location, borderCenter, borderRadius) && isExpendable(entity)) {
+                    removed += remove(entity, outOfBoundsRemoved, "outside the world border");
+                } else if (isEmptyHolder(entity)) {
+                    removed += remove(entity, emptyHoldersRemoved, "empty");
+                } else {
+                    kept.add(entity);
+                }
+            }
+
+            if (ConfigManager.shouldCleanupDuplicateEntities()) {
+                removed += removeDuplicates(kept);
+            }
+            removed += trimToCeiling(chunk, kept, present - removed);
+            return removed;
+        }
+
+        private boolean isProtected(Entity entity) {
+            return entity instanceof Boat || entity instanceof Minecart
+                    || protectedTypes.contains(entity.getType().name())
+                    || EntityProtection.isRidingOrRidden(entity)
+                    || (ConfigManager.shouldSkipNamedEntities() && EntityProtection.isNamed(entity))
+                    || (ConfigManager.shouldSkipTamedAnimals() && EntityProtection.isTamed(entity))
+                    || (ConfigManager.shouldSkipLeashedEntities() && EntityProtection.isLeashed(entity))
+                    || EntityProtection.isPluginOwned(entity);
+        }
+
+        /**
+         * Removes copies: mobs of one type, born on the same tick and facing exactly
+         * the same way. Real neighbours do not match, because every mob spawns with a
+         * random rotation and keeps turning.
+         */
+        private int removeDuplicates(List<Entity> kept) {
+            double radius = ConfigManager.getDuplicateDetectionRadius();
+            Map<String, List<Location>> originals = new HashMap<>();
+            List<Entity> gone = new ArrayList<>();
+            for (Entity entity : kept) {
+                if (!(entity instanceof Mob) || entity.getTicksLived() < DUPLICATE_MIN_AGE_TICKS) {
+                    continue;
+                }
+                Location location = entity.getLocation();
+                List<Location> same = originals.computeIfAbsent(entity.getType().name() + ':' + entity.getTicksLived()
+                        + ':' + location.getYaw() + ':' + location.getPitch(), key -> new ArrayList<>(1));
+                boolean copy = false;
+                for (Location original : same) {
+                    copy |= original.distanceSquared(location) <= radius * radius;
+                }
+                if (!copy) {
+                    same.add(location);
+                } else if (isExpendable(entity) && remove(entity, duplicatesRemoved, "duplicate") == 1) {
+                    gone.add(entity);
+                }
+            }
+            kept.removeAll(gone);
+            return gone.size();
+        }
+
+        /** Brings an overcrowded chunk down to the ceiling, using only entities nobody owns. */
+        private int trimToCeiling(Chunk chunk, List<Entity> kept, int present) {
+            World world = chunk.getWorld();
+            int configured = ConfigManager.getMaxEntitiesPerChunk(world);
+            if (configured <= 0) {
+                return 0;
+            }
+            int ceiling = AdaptiveThresholdEngine.getInstance().getEffectiveLimit(
+                    AdaptiveThresholdEngine.LimitCategory.ENTITIES, configured);
+            int excess = present - ceiling;
+            if (excess <= 0) {
+                return 0;
+            }
+
+            List<Entity> candidates = new ArrayList<>();
+            for (Entity entity : kept) {
+                if (isExpendable(entity)) {
+                    candidates.add(entity);
+                }
+            }
+            // Arrows before mobs, then the ones that have been there the longest.
+            candidates.sort(Comparator.comparing((Entity entity) -> entity instanceof Mob)
+                    .thenComparing(Comparator.comparingInt(Entity::getTicksLived).reversed()));
+
+            int removed = 0;
+            for (Entity entity : candidates) {
+                if (removed >= excess || budget.get() <= 0) {
+                    break;
+                }
+                removed += remove(entity, overflowRemoved, "too many entities in the chunk");
+            }
+
+            if (removed > 0) {
+                chunksTrimmed.incrementAndGet();
+                trimmed.addAndGet(removed);
+                ActionLogger.getInstance().log(ActionLogger.ActionType.ENTITY_CLEANED_BULK,
+                        world.getName(), world.getName() + "_" + chunk.getX() + "_" + chunk.getZ(),
+                        "Chunk over entity ceiling: " + present + " > " + ceiling
+                                + (ceiling == configured ? "" : " (configured " + configured + ")"),
+                        removed, trigger(), true, 0);
+            }
+            if (removed == candidates.size() && present - removed > configured) {
+                noteCrowded(chunk, present - removed);
+            }
+            return removed;
+        }
+
+        /** Counts, logs and removes. Returns 1 when the entity is really gone. */
+        private int remove(Entity entity, AtomicInteger counter, String reason) {
+            if (budget.getAndDecrement() <= 0) {
+                return 0;
+            }
+            if (ConfigManager.isDetailedLogging()) {
+                Location at = entity.getLocation();
+                LagXpert.getInstance().getLogger().info("Removed " + entity.getType().name()
+                        + " (" + reason + ")" + (ConfigManager.shouldIncludeLocations()
+                        ? " at " + entity.getWorld().getName() + " " + at.getBlockX() + " " + at.getBlockY()
+                        + " " + at.getBlockZ() : ""));
+            }
+            entity.remove();
+            counter.incrementAndGet();
+            totalRemoved.incrementAndGet();
+            return 1;
+        }
+
+        private synchronized void noteCrowded(Chunk chunk, int count) {
+            crowdedChunks++;
+            if (count > crowdedWorst) {
+                crowdedWorst = count;
+                crowdedPlace = chunk.getWorld().getName() + " x=" + ((chunk.getX() << 4) + 8)
+                        + " z=" + ((chunk.getZ() << 4) + 8);
+            }
+        }
+
+        void report(int removed, long durationMs) {
+            if (removed >= Math.max(1, ConfigManager.getEntityCleanupBroadcastThreshold())
+                    && ConfigManager.shouldBroadcastEntityCleanupCompletion()) {
+                Bukkit.broadcastMessage(MessageManager.color(ConfigManager.getEntityCleanupCompleteMessage()
+                        .replace("{count}", String.valueOf(removed))));
+            }
+            // Trimmed chunks already have their own entry.
+            int rest = removed - trimmed.get();
+            if (rest > 0) {
+                ActionLogger.getInstance().log(ActionLogger.ActionType.ENTITY_CLEANED_BULK, null, null,
+                        "Broken, lost or leftover entities removed", rest, trigger(), true, durationMs);
+            }
+            if (!ConfigManager.shouldLogStatistics() && !ConfigManager.isDebugEnabled()) {
+                return;
+            }
+            if (removed > 0 || ConfigManager.isDebugEnabled()) {
+                LagXpert.getInstance().getLogger().info(
+                        "Removed " + removed + " entities in " + durationMs + "ms.");
+            }
+            reportCrowded();
+        }
+
+        /** Tells the owner where a person has to look, once per place and not every cycle. */
+        private synchronized void reportCrowded() {
+            if (crowdedPlace.equals(lastCrowdedReport)) {
+                return;
+            }
+            lastCrowdedReport = crowdedPlace;
+            if (crowdedChunks > 0) {
+                LagXpert.getInstance().getLogger().info("" + crowdedChunks
+                        + " chunk(s) hold more entities than allowed, but what is left there is protected."
+                        + " Fullest: " + crowdedWorst + " entities at " + crowdedPlace + ".");
+            }
+        }
+    }
+
+    // ─── Checks ─────────────────────────────────────────────────────────
+
+    private static boolean isBroken(Location location, double voidLevel) {
+        return !Double.isFinite(location.getX()) || !Double.isFinite(location.getY())
+                || !Double.isFinite(location.getZ()) || location.getY() < voidLevel;
+    }
+
+    private static boolean isOutside(Location location, Location center, double radius) {
+        return Math.abs(location.getX() - center.getX()) > radius
+                || Math.abs(location.getZ() - center.getZ()) > radius;
+    }
+
+    /** True for what nobody would miss: wild mobs without loot, and arrows stuck in a block. */
+    private static boolean isExpendable(Entity entity) {
+        if (entity instanceof Mob) {
+            Mob mob = (Mob) entity;
+            return EntityProtection.kindOf(mob) == EntityProtection.Kind.EXPENDABLE
+                    && !EntityProtection.isKeptByGame(mob)
+                    && !EntityProtection.hasValuableGear(mob);
+        }
+        return entity instanceof AbstractArrow && !(entity instanceof Trident)
+                && ((AbstractArrow) entity).isInBlock() && entity.getTicksLived() > ARROW_MIN_AGE_TICKS;
+    }
+
+    /** Item frames and armour stands without content, if the owner asked for them to go. */
+    private static boolean isEmptyHolder(Entity entity) {
+        if (entity instanceof ItemFrame) {
+            return ConfigManager.shouldCleanupEmptyItemFrames() && isEmpty(((ItemFrame) entity).getItem());
+        }
+        if (entity instanceof ArmorStand && ConfigManager.shouldCleanupEmptyArmorStands()) {
+            ArmorStand stand = (ArmorStand) entity;
+            // Invisible and marker stands are the building blocks of holograms and maps.
+            if (!stand.isVisible() || stand.isMarker()) {
+                return false;
+            }
+            EntityEquipment gear = stand.getEquipment();
+            return gear != null && isEmpty(gear.getItemInMainHand()) && isEmpty(gear.getItemInOffHand())
+                    && isEmpty(gear.getHelmet()) && isEmpty(gear.getChestplate())
+                    && isEmpty(gear.getLeggings()) && isEmpty(gear.getBoots());
+        }
+        return false;
+    }
+
+    private static boolean isEmpty(ItemStack item) {
+        return item == null || item.getType().isAir();
+    }
+
+    /** Worlds always started at 0 before 1.17 made the height configurable. */
+    private static int minHeight(World world) {
+        if (MIN_HEIGHT != null) {
+            try {
+                return (Integer) MIN_HEIGHT.invoke(world);
+            } catch (ReflectiveOperationException e) {
+                // Fall through to the lowest value any version uses by default.
+                return -64;
+            }
+        }
+        return 0;
+    }
+
+    private static Method findMinHeight() {
+        try {
+            return World.class.getMethod("getMinHeight");
+        } catch (NoSuchMethodException e) {
+            return null;
+        }
+    }
+
+    private static String trigger() {
+        return EmergencyController.getInstance().getCurrentState() == EmergencyController.ServerState.NORMAL
+                ? "auto" : "emergency";
     }
 }

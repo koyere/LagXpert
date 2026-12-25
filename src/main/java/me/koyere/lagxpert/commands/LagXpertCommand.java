@@ -1,654 +1,394 @@
 package me.koyere.lagxpert.commands;
 
 import me.koyere.lagxpert.LagXpert;
-import me.koyere.lagxpert.system.AbyssManager;
+import me.koyere.lagxpert.config.YamlFiles;
+import me.koyere.lagxpert.gui.GUIManager;
 import me.koyere.lagxpert.system.ActionLogger;
 import me.koyere.lagxpert.system.AdaptiveThresholdEngine;
 import me.koyere.lagxpert.system.EmergencyController;
 import me.koyere.lagxpert.system.EmergencyResponseCoordinator;
-import me.koyere.lagxpert.system.LagDiagnosticsEngine;
 import me.koyere.lagxpert.system.PerformanceHistory;
 import me.koyere.lagxpert.system.ProfileManager;
-import me.koyere.lagxpert.monitoring.TPSMonitor;
-import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.system.ServerHealth;
+import me.koyere.lagxpert.utils.ClickableText;
 import me.koyere.lagxpert.utils.MessageManager;
-// Unused Bukkit imports for specific types (Chunk, Material, etc.) are removed for this command's current logic.
-// They would be needed if specific subcommands here performed direct world manipulation.
-import org.bukkit.Bukkit; // Needed for Bukkit.getWorlds() in TabCompleter
-import org.bukkit.World;  // Needed for Bukkit.getWorlds() in TabCompleter
+import me.koyere.lagxpert.utils.SchedulerWrapper;
+import org.bukkit.Bukkit;
+import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
-// Player import is not directly used in this class if subcommands are handled by other classes or checks are internal to them
-// import org.bukkit.entity.Player;
+import org.bukkit.entity.Player;
 
-
-import java.time.LocalTime;
-import java.time.format.DateTimeFormatter;
-import java.util.ArrayList; // Needed for TabCompleter world list
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
-// HashMap and Map imports are not strictly needed in this specific version of LagXpertCommand
-// if InspectCommand handles its own placeholder maps.
-// import java.util.HashMap;
-// import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Locale;
+import java.util.Map;
 
-
-/**
- * Handles the main /lagxpert command and its subcommands.
- * Provides functionalities like help, reloading configuration, inspecting chunks,
- * and informing users about other relevant commands like /chunkstatus.
- */
+/** /lagxpert and its subcommands. Everything except teleporting also works from the console. */
 public class LagXpertCommand implements CommandExecutor, TabCompleter {
 
-    // A list of root subcommands for easy management and tab-completion.
-    private static final List<String> ROOT_SUBCOMMANDS = Arrays.asList(
-            "help", "reload", "inspect", "chunkload",
-            "optimize", "status", "emergency", "profile", "diagnose");
+    /** Subcommand to the permission it needs, in the order of the help. */
+    private static final Map<String, String> SUBCOMMANDS = new LinkedHashMap<>();
 
-    /** Subcommands that require the general admin permission. */
-    private static final List<String> ADMIN_SUBCOMMANDS = Arrays.asList(
-            "reload", "inspect", "optimize", "status", "emergency", "profile", "diagnose");
+    static {
+        SUBCOMMANDS.put("status", "lagxpert.admin.status");
+        SUBCOMMANDS.put("diagnose", "lagxpert.admin.diagnostics");
+        SUBCOMMANDS.put("optimize", "lagxpert.admin.optimize");
+        SUBCOMMANDS.put("inspect", "lagxpert.admin.inspect");
+        SUBCOMMANDS.put("tps", "lagxpert.tps");
+        SUBCOMMANDS.put("profile", ProfileManager.PERMISSION);
+        SUBCOMMANDS.put("gui", "lagxpert.gui");
+        SUBCOMMANDS.put("emergency", "lagxpert.admin.emergency");
+        SUBCOMMANDS.put("reload", "lagxpert.admin.reload");
+        SUBCOMMANDS.put("tp", "lagxpert.admin.diagnostics.teleport");
+        SUBCOMMANDS.put("help", "lagxpert.use");
+    }
+
+    /** Help entries: section, message key under help.commands, permission. */
+    private static final String[][] HELP = {
+            {"understand", "status", "lagxpert.admin.status"},
+            {"understand", "diagnose", "lagxpert.admin.diagnostics"},
+            {"understand", "inspect", "lagxpert.admin.inspect"},
+            {"understand", "chunkstatus", "lagxpert.chunkstatus"},
+            {"understand", "tps", "lagxpert.tps"},
+            {"act", "optimize", "lagxpert.admin.optimize"},
+            {"act", "clearitems", "lagxpert.clearitems"},
+            {"act", "abyss", "lagxpert.abyss"},
+            {"configure", "profile", ProfileManager.PERMISSION},
+            {"configure", "gui", "lagxpert.gui"},
+            {"configure", "emergency", "lagxpert.admin.emergency"},
+            {"configure", "reload", "lagxpert.admin.reload"},
+    };
+
+    private static boolean has(CommandSender sender, String permission) {
+        return sender.hasPermission(permission) || sender.hasPermission("lagxpert.admin");
+    }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-
-        // If no arguments are provided, or "help" is explicitly requested, show the help message.
-        if (args.length == 0 || args[0].equalsIgnoreCase("help")) {
-            sendHelp(sender);
+        if (args.length == 0) {
+            home(sender);
             return true;
         }
+        String name = args[0].toLowerCase(Locale.ROOT);
+        String permission = SUBCOMMANDS.get(name);
+        if (permission == null) {
+            ClickableText.send(sender, MessageManager.prefixed("general.unknown-subcommand", "subcommand", args[0]));
+            return true;
+        }
+        if (!has(sender, permission)) {
+            sender.sendMessage(MessageManager.prefixed("general.no-permission"));
+            return true;
+        }
+        String[] rest = Arrays.copyOfRange(args, 1, args.length);
+        switch (name) {
+            case "status": status(sender); break;
+            case "diagnose": diagnose(sender, rest); break;
+            case "optimize": OptimizeAction.execute(sender); break;
+            case "inspect": InspectCommand.execute(sender, rest); break;
+            case "tps": TPSCommand.show(sender, rest); break;
+            case "profile": profile(sender, rest); break;
+            case "gui": LagXpertGUICommand.open(sender); break;
+            case "emergency": emergency(sender, rest); break;
+            case "reload": reload(sender); break;
+            case "tp": InspectCommand.executeTeleport(sender, rest); break;
+            default: help(sender); break;
+        }
+        return true;
+    }
 
-        String subCommand = args[0].toLowerCase(); // Process subcommand in lowercase for case-insensitivity.
+    // ─── Home and help ──────────────────────────────────────────────────
 
-        switch (subCommand) {
-            case "reload":
-                return handleReload(sender);
-            case "inspect":
-                // Check permission for the inspect subcommand
-                if (!sender.hasPermission("lagxpert.admin")) { // Or a more specific "lagxpert.inspect" permission
-                    sender.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-                    return true;
-                }
-                // Prepare arguments for InspectCommand.execute by removing "inspect" itself.
-                // args[0] is "inspect", so we pass args starting from index 1.
-                String[] inspectArgs = new String[0]; // Default to empty if only "/lagxpert inspect" is typed
-                if (args.length > 1) {
-                    inspectArgs = new String[args.length - 1];
-                    System.arraycopy(args, 1, inspectArgs, 0, args.length - 1);
-                }
-                // Call the static execute method from InspectCommand class
-                return InspectCommand.execute(sender, inspectArgs);
-            case "chunkload":
-                sender.sendMessage(MessageManager.getPrefixedMessage("chunkload.use-chunkstatus-command"));
-                return true;
-            case "optimize":
-                return OptimizeAction.execute(sender);
-            case "status":
-                return handleStatus(sender);
-            case "emergency":
-                return handleEmergency(sender, args);
-            case "profile":
-                return handleProfile(sender, args);
-            case "diagnose":
-                return handleDiagnose(sender, args);
-            default:
-                // Handle any unknown subcommands.
-                sender.sendMessage(MessageManager.getPrefixedMessage("general.invalid-command"));
-                return true;
+    /** /lagxpert alone: how the server is doing and the few commands that matter. */
+    private static void home(CommandSender sender) {
+        sender.sendMessage(MessageManager.format("home.title",
+                "version", LagXpert.getInstance().getDescription().getVersion()));
+        if (has(sender, "lagxpert.tps")) {
+            ServerHealth health = ServerHealth.now();
+            ClickableText.send(sender, health.getHeadline());
+            sender.sendMessage(health.getNumbers());
+        }
+        warnings(sender);
+        for (String entry : new String[]{"diagnose", "optimize", "profile", "gui"}) {
+            if (has(sender, SUBCOMMANDS.get(entry)) && (sender instanceof Player || !entry.equals("gui"))) {
+                ClickableText.send(sender, MessageManager.get("home." + entry));
+            }
+        }
+        if (!has(sender, "lagxpert.admin.diagnostics") && has(sender, "lagxpert.chunkstatus")) {
+            ClickableText.send(sender, MessageManager.get("help.commands.chunkstatus"));
+        }
+        ClickableText.send(sender, MessageManager.get("home.help"));
+    }
+
+    /** Problems the owner should know about before anything else. */
+    private static void warnings(CommandSender sender) {
+        if (has(sender, "lagxpert.admin.status")) {
+            YamlFiles.getBrokenFiles().forEach((file, problem) -> ClickableText.send(sender,
+                    MessageManager.format("home.broken-file", "file", file, "problem", problem)));
         }
     }
 
-    /**
-     * Handles the /lagxpert status subcommand.
-     * Shows a text dashboard with server health, recent actions, and trends.
-     */
-    private boolean handleStatus(CommandSender sender) {
-        if (!canRunAdminSubcommand(sender, "status")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-            return true;
-        }
-
-        // Every line is driven by messages.yml so the dashboard can be translated,
-        // matching the convention the rest of the plugin already follows.
-        String sep = MessageManager.get("status.separator");
-        sender.sendMessage(sep);
-        sender.sendMessage(MessageManager.get("status.header"));
-        sender.sendMessage(sep);
-
-        // Server state
-        EmergencyController controller = EmergencyController.getInstance();
-        EmergencyController.ServerState state = controller.getCurrentState();
-        sender.sendMessage(MessageManager.getFormatted("status.server-state", mapOf(
-                "state", state.name(),
-                "state_color", stateColorCode(state))));
-
-        // TPS
-        double tps = TPSMonitor.getCurrentTPS();
-        sender.sendMessage(MessageManager.getFormatted("status.tps", mapOf(
-                "tps", String.format("%.2f", tps),
-                "tps_color", tps >= 19 ? "&a" : tps >= 16 ? "&e" : "&c")));
-
-        // Memory
-        long maxMem = Runtime.getRuntime().maxMemory();
-        long usedMem = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
-        double memPct = maxMem > 0 ? (double) usedMem / maxMem * 100.0 : 0;
-        sender.sendMessage(MessageManager.getFormatted("status.memory", mapOf(
-                "percent", String.format("%.1f", memPct),
-                "used", usedMem / 1024 / 1024,
-                "max", maxMem / 1024 / 1024,
-                "mem_color", memPct < 70 ? "&a" : memPct < 85 ? "&e" : "&c")));
-
-        // Active profile, since it explains why the limits are what they are
-        String activeProfile = ProfileManager.getInstance().getActiveProfile();
-        sender.sendMessage(MessageManager.getFormatted("status.profile", mapOf(
-                "profile", activeProfile == null ? "none" : activeProfile)));
-        sender.sendMessage("");
-
-        // Limits actually being enforced right now
-        AdaptiveThresholdEngine adaptive = AdaptiveThresholdEngine.getInstance();
-        sender.sendMessage(MessageManager.get("status.limits-header"));
-        sender.sendMessage(MessageManager.getFormatted("status.limits-health", mapOf(
-                "health", String.format("%.2f", adaptive.getHealthFactor()))));
-        sender.sendMessage(MessageManager.getFormatted("status.limits-values", mapOf(
-                "mobs", String.format("%.0f%%", adaptive.getMobMultiplier() * 100),
-                "storage", String.format("%.0f%%", adaptive.getStorageMultiplier() * 100),
-                "entities", String.format("%.0f%%", adaptive.getEntityMultiplier() * 100),
-                "redstone", String.format("%.0f%%", adaptive.getRedstoneMultiplier() * 100))));
-        sender.sendMessage(adaptive.isCurrentlyThrottling()
-                ? MessageManager.get("status.limits-throttling")
-                : MessageManager.get("status.limits-normal"));
-        sender.sendMessage("");
-
-        // Which emergency responses are currently in force
-        sender.sendMessage(MessageManager.get("status.emergency-header"));
-        sender.sendMessage(MessageManager.getFormatted("status.emergency-values", mapOf(
-                "spawns", yesNo(controller.shouldBlockNaturalSpawns()),
-                "ai", yesNo(EmergencyResponseCoordinator.getInstance().isAiCurrentlyFrozen()),
-                "preloader", controller.shouldPauseChunkPreloader() ? "&cpaused" : "&arunning",
-                "redstone", controller.shouldDisableRedstoneClocks() ? "&cdisabled" : "&aallowed")));
-        sender.sendMessage("");
-
-        // Recent corrective actions
-        java.util.List<ActionLogger.ActionRecord> recent = ActionLogger.getInstance().getRecent(5);
-        sender.sendMessage(MessageManager.get("status.actions-header"));
-        if (recent.isEmpty()) {
-            sender.sendMessage(MessageManager.get("status.actions-none"));
-        } else {
-            for (ActionLogger.ActionRecord record : recent) {
-                sender.sendMessage(MessageManager.getFormatted("status.actions-entry", mapOf(
-                        "type", record.getType().name(),
-                        "count", record.getCount(),
-                        "age", formatAge(System.currentTimeMillis() - record.getTimestamp()))));
+    private static void help(CommandSender sender) {
+        sender.sendMessage(MessageManager.get("help.title"));
+        String section = "";
+        for (String[] entry : HELP) {
+            if (!has(sender, entry[2]) || (entry[1].equals("gui") && !(sender instanceof Player))) {
+                continue;
             }
+            if (!section.equals(entry[0])) {
+                section = entry[0];
+                sender.sendMessage(MessageManager.get("help.sections." + section));
+            }
+            ClickableText.send(sender, MessageManager.get("help.commands." + entry[1]));
         }
-        sender.sendMessage("");
+    }
 
-        // Historical trends
+    // ─── Status ─────────────────────────────────────────────────────────
+
+    private static void status(CommandSender sender) {
+        ServerHealth health = ServerHealth.now();
+        sender.sendMessage(MessageManager.get("status.title"));
+        ClickableText.send(sender, health.getHeadline());
+        sender.sendMessage(health.getNumbers());
+        warnings(sender);
+
+        measures(sender);
+        ProfileManager profiles = ProfileManager.getInstance();
+        if (profiles.getActiveProfile() != null) {
+            sender.sendMessage(activeProfile(profiles));
+        }
+        sender.sendMessage(MessageManager.format("status.modules",
+                "modules", String.join(", ", LagXpert.getInstance().getActiveModules())));
+
+        List<ActionLogger.ActionRecord> recent = ActionLogger.getInstance().getRecent(5);
+        sender.sendMessage(MessageManager.get(recent.isEmpty() ? "status.no-actions" : "status.actions"));
+        for (ActionLogger.ActionRecord record : recent) {
+            String type = record.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+            String detail = record.getDetail() == null || record.getDetail().isEmpty() ? type : record.getDetail();
+            if (record.getCount() > 1 && !detail.contains(String.valueOf(record.getCount()))) {
+                detail += " (" + record.getCount() + ")";
+            }
+            sender.sendMessage(MessageManager.format("status.action", "what", detail, "age", age(System.currentTimeMillis() - record.getTimestamp())));
+        }
+
         PerformanceHistory history = PerformanceHistory.getInstance();
-        sender.sendMessage(MessageManager.get("status.trends-header"));
-        sender.sendMessage(MessageManager.getFormatted("status.trends-summary", mapOf(
-                "snapshots", history.getSnapshotCount(),
-                "peak_players", history.getPeakPlayerCount())));
-
-        if (history.getSnapshotCount() > 0) {
-            int peakHour = history.getPeakLagHour();
-            sender.sendMessage(MessageManager.getFormatted("status.trends-peak-hour", mapOf(
-                    "hour", peakHour,
-                    "tps", String.format("%.2f", history.getAverageTpsForHour(peakHour)))));
-
-            PerformanceHistory.TrendAnalysis trend = history.getEntityTrend(6);
-            sender.sendMessage(MessageManager.getFormatted("status.trends-entities", mapOf(
-                    "direction", trend.getDirection(),
-                    "change", String.format("%+.0f", trend.getHourlyChange()))));
+        int hour = history.getPeakLagHour();
+        if (hour >= 0 && history.getSnapshotCount() > 24) {
+            double tps = history.getAverageTpsForHour(hour);
+            if (tps < 19.5) {
+                sender.sendMessage(MessageManager.format("status.slowest-hour", "hour", hour,
+                        "tps", String.format(Locale.ROOT, "%.1f", tps)));
+            }
         }
-
-        sender.sendMessage("");
-        sender.sendMessage(MessageManager.get("status.hint"));
-        sender.sendMessage(sep);
-        return true;
+        if (health.getLevel() != ServerHealth.Level.HEALTHY) {
+            ClickableText.send(sender, MessageManager.get("status.next-step"));
+        }
     }
 
-    /**
-     * Handles the /lagxpert emergency subcommand.
-     * /lagxpert emergency status  — shows current emergency state
-     * /lagxpert emergency force-normal — forces return to NORMAL state
-     */
-    private boolean handleEmergency(CommandSender sender, String[] args) {
-        if (!canRunAdminSubcommand(sender, "emergency")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-            return true;
+    /** What is limited right now because the server is under load. */
+    private static void measures(CommandSender sender) {
+        EmergencyController controller = EmergencyController.getInstance();
+        AdaptiveThresholdEngine limits = AdaptiveThresholdEngine.getInstance();
+        List<String> measures = new ArrayList<>();
+        if (limits.isCurrentlyThrottling()) {
+            measures.add(MessageManager.format("status.measure.limits",
+                    "mobs", Math.round(limits.getMobMultiplier() * 100),
+                    "blocks", Math.round(limits.getStorageMultiplier() * 100)));
         }
-
-        if (args.length < 2) {
-            // Show current emergency status
-            EmergencyController ec = EmergencyController.getInstance();
-            sender.sendMessage(MessageManager.color("&8&m------------------------------------------"));
-            sender.sendMessage(MessageManager.color(
-                    "&eEmergency Controller: &f" + ec.getCurrentState().name()));
-            if (ec.getCurrentState() != EmergencyController.ServerState.NORMAL) {
-                sender.sendMessage(MessageManager.color(
-                        "  &7Time in state: &f" + (ec.getTimeInCurrentStateMs() / 1000) + "s"));
-                sender.sendMessage(MessageManager.color(
-                        "  &7Mob Cap: &f" + String.format("%.0f%%", ec.getMobCapMultiplier() * 100)));
-                sender.sendMessage(MessageManager.color(
-                        "  &7Block Spawns: &f" + (ec.shouldBlockNaturalSpawns() ? "&cYes" : "&aNo")));
-                sender.sendMessage(MessageManager.color(
-                        "  &7AI Distance: &f" + ec.getAIDistanceThreshold() + " blocks"));
-                sender.sendMessage(MessageManager.color(
-                        "  &7Preloader: &f" + (ec.shouldPauseChunkPreloader() ? "&cPaused" : "&aRunning")));
-                sender.sendMessage(MessageManager.color(
-                        "  &7Redstone Clocks: &f" + (ec.shouldDisableRedstoneClocks() ? "&cDisabled" : "&aAllowed")));
-            }
-            sender.sendMessage(MessageManager.color(
-                    "&7Usage: /lagxpert emergency [status|force-normal]"));
-            return true;
+        if (controller.shouldBlockNaturalSpawns()) {
+            measures.add(MessageManager.get("status.measure.spawns"));
         }
-
-        if (args[1].equalsIgnoreCase("force-normal")) {
-            boolean result = EmergencyController.getInstance().forceNormal();
-            if (result) {
-                sender.sendMessage(MessageManager.getPrefixedMessage(
-                        "alerts.messages.emergency-controller.force-normal"));
-            } else {
-                sender.sendMessage(MessageManager.color("&cForce-normal is not allowed in config."));
-            }
-            return true;
+        if (EmergencyResponseCoordinator.getInstance().isAiCurrentlyFrozen()) {
+            measures.add(MessageManager.get("status.measure.ai"));
         }
-
-        if (args[1].equalsIgnoreCase("status")) {
-            EmergencyController ec = EmergencyController.getInstance();
-            java.util.Map<String, Object> status = ec.getStatus();
-            sender.sendMessage(MessageManager.color("&eEmergency Controller Status:"));
-            for (java.util.Map.Entry<String, Object> entry : status.entrySet()) {
-                sender.sendMessage(MessageManager.color(
-                        "  &7" + entry.getKey() + ": &f" + entry.getValue()));
-            }
-            return true;
+        if (controller.shouldDisableRedstoneClocks()) {
+            measures.add(MessageManager.get("status.measure.redstone"));
         }
-
-        sender.sendMessage(MessageManager.color("&cUnknown emergency subcommand. Use: status or force-normal"));
-        return true;
+        if (controller.isSimulationDistanceLowered()) {
+            measures.add(MessageManager.format("status.measure.simulation",
+                    "distance", controller.getSimulationDistanceCap()));
+        }
+        String state = controller.getCurrentState().name().toLowerCase(Locale.ROOT);
+        if (controller.getCurrentState() != EmergencyController.ServerState.NORMAL) {
+            sender.sendMessage(MessageManager.format("status.state", "state", state,
+                    "age", age(controller.getTimeInCurrentStateMs())));
+        }
+        sender.sendMessage(MessageManager.get(measures.isEmpty() ? "status.no-measures" : "status.measures"));
+        measures.forEach(sender::sendMessage);
     }
 
-    /**
-     * Handles the /lagxpert diagnose subcommand.
-     *
-     * /lagxpert diagnose            — opens the GUI for players, prints for console
-     * /lagxpert diagnose chat       — force the text report even in-game
-     * /lagxpert diagnose refresh    — force a fresh scan
-     */
-    private boolean handleDiagnose(CommandSender sender, String[] args) {
-        if (!canRunAdminSubcommand(sender, "diagnose")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-            return true;
+    private static String age(long millis) {
+        long seconds = Math.max(0, millis / 1000);
+        if (seconds < 60) {
+            return seconds + "s";
         }
-
-        boolean forceRescan = args.length > 1 && args[1].equalsIgnoreCase("refresh");
-        boolean forceChat = args.length > 1 && args[1].equalsIgnoreCase("chat");
-
-        boolean useGui = (sender instanceof org.bukkit.entity.Player) && !forceChat;
-
-        if (useGui) {
-            org.bukkit.entity.Player player = (org.bukkit.entity.Player) sender;
-            me.koyere.lagxpert.gui.GUIManager.getInstance().openDiagnosticsGUI(player, forceRescan);
-            return true;
+        if (seconds < 3600) {
+            return seconds / 60 + "min";
         }
+        return seconds < 172_800 ? seconds / 3600 + "h" : seconds / 86_400 + "d";
+    }
 
-        // Text path: console, or a player who explicitly asked for chat output.
-        LagDiagnosticsEngine engine = LagDiagnosticsEngine.getInstance();
+    // ─── Actions ────────────────────────────────────────────────────────
 
-        LagDiagnosticsEngine.DiagnosticsReport cached =
-                forceRescan ? null : engine.getCachedReport();
-        if (cached != null) {
-            me.koyere.lagxpert.gui.DiagnosticsGUI.sendChatReport(sender, cached, 10);
-            return true;
+    private static void diagnose(CommandSender sender, String[] args) {
+        String option = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
+        boolean rescan = option.equals("refresh");
+        if (sender instanceof Player && !option.equals("chat")) {
+            GUIManager.getInstance().openDiagnosticsGUI((Player) sender, rescan);
+        } else {
+            DiagnoseAction.execute(sender, rescan);
         }
+    }
 
-        sender.sendMessage(MessageManager.getPrefixedMessage("diagnostics.scanning"));
+    private static void emergency(CommandSender sender, String[] args) {
+        EmergencyController controller = EmergencyController.getInstance();
+        if (args.length > 0 && args[0].equalsIgnoreCase("force-normal")) {
+            sender.sendMessage(MessageManager.prefixed(controller.forceNormal()
+                    ? "alerts.messages.emergency-controller.force-normal" : "emergency.force-normal-disabled"));
+            return;
+        }
+        if (!controller.isEnabled()) {
+            sender.sendMessage(MessageManager.prefixed("emergency.disabled"));
+            return;
+        }
+        sender.sendMessage(MessageManager.format("emergency.state." + controller.getCurrentState().name()
+                .toLowerCase(Locale.ROOT), "age", age(controller.getTimeInCurrentStateMs())));
+        measures(sender);
+        if (controller.getCurrentState() != EmergencyController.ServerState.NORMAL) {
+            ClickableText.send(sender, MessageManager.get("emergency.hint"));
+        }
+    }
 
-        engine.requestReport(forceRescan, report -> {
-            if (report == null) {
-                sender.sendMessage(MessageManager.getPrefixedMessage("diagnostics.scan-in-progress"));
+    /** /lagxpert profile [list | revert | name [minutes]]. */
+    private static void profile(CommandSender sender, String[] args) {
+        ProfileManager manager = ProfileManager.getInstance();
+        if (args.length == 0 || args[0].equalsIgnoreCase("list")) {
+            sender.sendMessage(MessageManager.get("profile.title"));
+            sender.sendMessage(manager.getActiveProfile() == null
+                    ? MessageManager.get("profile.own-settings") : activeProfile(manager));
+            manager.getProfiles().forEach((name, description) -> ClickableText.send(sender,
+                    MessageManager.format("profile.entry", "name", name, "description", description)));
+            ClickableText.send(sender, MessageManager.get("profile.how-to"));
+            return;
+        }
+        if (args[0].equalsIgnoreCase("revert")) {
+            manager.revertAndReport(sender);
+            return;
+        }
+        int minutes = manager.getDefaultMinutes();
+        if (args.length > 1) {
+            try {
+                minutes = Integer.parseInt(args[1]);
+            } catch (NumberFormatException e) {
+                minutes = -1;
+            }
+            if (minutes < 0) {
+                sender.sendMessage(MessageManager.prefixed("profile.bad-minutes", "value", args[1]));
                 return;
             }
-            me.koyere.lagxpert.gui.DiagnosticsGUI.sendChatReport(sender, report, 10);
+        }
+        manager.applyAndReport(sender, args[0], minutes);
+    }
+
+    private static String activeProfile(ProfileManager manager) {
+        return MessageManager.format(manager.getMinutesLeft() > 0
+                        ? "profile.active-temporarily" : "profile.active-permanently",
+                "name", manager.getActiveProfile(), "by", manager.getAppliedBy(),
+                "age", age(System.currentTimeMillis() - manager.getActiveSince()),
+                "minutes", manager.getMinutesLeft());
+    }
+
+    private static void reload(CommandSender sender) {
+        SchedulerWrapper.runTask(() -> {
+            List<String> problems = new ArrayList<>(LagXpert.getInstance().reloadAllConfigurations());
+            Map<String, String> broken = YamlFiles.getBrokenFiles();
+            broken.forEach((file, problem) -> problems.add(file + " (" + problem + ")"));
+            if (problems.isEmpty()) {
+                sender.sendMessage(MessageManager.prefixed("general.config-reloaded"));
+            } else {
+                sender.sendMessage(MessageManager.prefixed("general.reload-problems",
+                        "problems", String.join(", ", problems)));
+            }
+            ActionLogger.getInstance().log(ActionLogger.ActionType.MANUAL_RELOAD, "server", "",
+                    "Configuration reloaded", 1, "player:" + sender.getName(), problems.isEmpty(), 0);
         });
-        return true;
     }
 
-    /**
-     * Single source of truth for whether a sender may use an admin subcommand.
-     *
-     * Help output, tab completion and the handlers all consult this method. When
-     * they each had their own check, the help menu advertised commands that the
-     * execution path then refused.
-     *
-     * A holder of the broad {@code lagxpert.admin} node can use everything; the
-     * finer-grained nodes exist so a limited admin can be granted just one action.
-     */
-    private static boolean canRunAdminSubcommand(CommandSender sender, String subCommand) {
-        if (sender.hasPermission("lagxpert.admin")) {
-            return true;
-        }
-        switch (subCommand.toLowerCase()) {
-            case "optimize":
-                return sender.hasPermission("lagxpert.admin.optimize");
-            case "emergency":
-                return sender.hasPermission("lagxpert.admin.emergency");
-            case "profile":
-                return sender.hasPermission(ProfileManager.getInstance().getRequiredPermission());
-            case "diagnose":
-                return sender.hasPermission("lagxpert.admin.diagnostics");
-            case "status":
-                return sender.hasPermission("lagxpert.admin.status");
-            default:
-                return false;
-        }
-    }
-
-    /**
-     * Handles the /lagxpert profile subcommand.
-     *
-     * /lagxpert profile                — shows the active profile and the list
-     * /lagxpert profile list           — lists available profiles
-     * /lagxpert profile &lt;name&gt;   — applies a profile
-     * /lagxpert profile revert         — restores the pre-profile configuration
-     */
-    private boolean handleProfile(CommandSender sender, String[] args) {
-        ProfileManager manager = ProfileManager.getInstance();
-
-        // The required permission is operator-configurable in profiles.yml.
-        String permission = manager.getRequiredPermission();
-        if (!sender.hasPermission(permission)) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-            return true;
-        }
-
-        if (args.length < 2 || args[1].equalsIgnoreCase("list")) {
-            sendProfileList(sender, manager);
-            return true;
-        }
-
-        String action = args[1].toLowerCase();
-
-        if (action.equals("revert")) {
-            ProfileManager.ApplyResult result = manager.revert(sender.getName());
-            sender.sendMessage(MessageManager.getPrefix() + MessageManager.color(
-                    (result.isSuccess() ? "&a" : "&c") + result.getMessage()));
-            return true;
-        }
-
-        if (!manager.hasProfile(action)) {
-            java.util.Map<String, Object> placeholders = new java.util.HashMap<>();
-            placeholders.put("profile", args[1]);
-            placeholders.put("available", String.join(", ", manager.getProfileNames()));
-            sender.sendMessage(MessageManager.getPrefixedFormattedMessage(
-                    "profile.unknown", placeholders));
-            return true;
-        }
-
-        ProfileManager.ApplyResult result = manager.apply(action, sender.getName());
-        sender.sendMessage(MessageManager.getPrefix() + MessageManager.color(
-                (result.isSuccess() ? "&a" : "&c") + result.getMessage()));
-
-        if (result.isSuccess()) {
-            if (manager.getAutoRevertMinutes() > 0) {
-                java.util.Map<String, Object> placeholders = new java.util.HashMap<>();
-                placeholders.put("minutes", manager.getAutoRevertMinutes());
-                sender.sendMessage(MessageManager.getPrefixedFormattedMessage(
-                        "profile.auto-revert-notice", placeholders));
-            }
-            if (!result.getUnknownKeys().isEmpty()) {
-                java.util.Map<String, Object> placeholders = new java.util.HashMap<>();
-                placeholders.put("keys", String.join(", ", result.getUnknownKeys()));
-                sender.sendMessage(MessageManager.getPrefixedFormattedMessage(
-                        "profile.unknown-keys", placeholders));
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Prints the available profiles and which one is currently active.
-     */
-    private void sendProfileList(CommandSender sender, ProfileManager manager) {
-        sender.sendMessage(MessageManager.color("&8&m------------------------------------------"));
-        sender.sendMessage(MessageManager.get("profile.header"));
-
-        String active = manager.getActiveProfile();
-        if (active == null) {
-            sender.sendMessage(MessageManager.get("profile.none-active"));
-        } else {
-            java.util.Map<String, Object> placeholders = new java.util.HashMap<>();
-            placeholders.put("profile", active);
-            placeholders.put("by", manager.getAppliedBy() == null ? "unknown" : manager.getAppliedBy());
-            placeholders.put("age", formatAge(System.currentTimeMillis() - manager.getActiveSince()));
-            sender.sendMessage(MessageManager.getFormatted("profile.active", placeholders));
-        }
-
-        sender.sendMessage("");
-        for (String name : manager.getProfileNames()) {
-            java.util.Map<String, Object> placeholders = new java.util.HashMap<>();
-            placeholders.put("profile", name);
-            placeholders.put("description", manager.getDescription(name));
-            placeholders.put("marker", name.equalsIgnoreCase(active) ? "&a\u25b6 " : "&7\u2022 ");
-            sender.sendMessage(MessageManager.getFormatted("profile.list-entry", placeholders));
-        }
-
-        sender.sendMessage("");
-        sender.sendMessage(MessageManager.get("profile.usage"));
-        sender.sendMessage(MessageManager.color("&8&m------------------------------------------"));
-    }
-
-    /**
-     * Builds a placeholder map from alternating key/value arguments.
-     *
-     * Keeps the status dashboard readable; Java 11 has no map literal.
-     */
-    private static java.util.Map<String, Object> mapOf(Object... keyValuePairs) {
-        java.util.Map<String, Object> map = new java.util.HashMap<>();
-        for (int i = 0; i + 1 < keyValuePairs.length; i += 2) {
-            map.put(String.valueOf(keyValuePairs[i]), keyValuePairs[i + 1]);
-        }
-        return map;
-    }
-
-    private static String stateColorCode(EmergencyController.ServerState state) {
-        switch (state) {
-            case NORMAL: return "&a";
-            case WARNING: return "&e";
-            case CRITICAL: return "&c";
-            case EMERGENCY: return "&4";
-            default: return "&7";
-        }
-    }
-
-    private static String yesNo(boolean value) {
-        return value ? "&cyes" : "&ano";
-    }
-
-    private String formatAge(long ms) {
-        if (ms < 60000) return (ms / 1000) + "s";
-        if (ms < 3600000) return (ms / 60000) + "m";
-        return (ms / 3600000) + "h";
-    }
-    /**
-     * Sends a formatted help message to the CommandSender.
-     * The message includes available commands based on the sender's permissions
-     * and the current server time.
-     *
-     * @param sender The CommandSender to receive the help message.
-     */
-    private void sendHelp(CommandSender sender) {
-        String headerFooter = MessageManager.color("&8&m------------------------------------------");
-        String serverTime = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"));
-
-        sender.sendMessage(headerFooter);
-        // Dynamically display plugin name and version from plugin.yml.
-        if (LagXpert.getInstance() != null && LagXpert.getInstance().getDescription() != null) {
-            sender.sendMessage(MessageManager.color("&b&lLagXpert &7v" + LagXpert.getInstance().getDescription().getVersion() + " &8- &fHelp Menu"));
-        } else {
-            sender.sendMessage(MessageManager.color("&b&lLagXpert &8- &fHelp Menu")); // Fallback if instance or description is null
-        }
-        sender.sendMessage(MessageManager.color("&7Server Time: &e" + serverTime));
-        sender.sendMessage(""); // Empty line for better readability.
-
-        // Display command help based on sender's permissions.
-        // Assumes corresponding "help.command_name" keys exist in messages.yml.
-        if (sender.hasPermission("lagxpert.use")) { // General permission for basic commands
-            // help.inspect is now conditional on lagxpert.admin below
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.chunkstatus")); // Reminds about /chunkstatus
-        }
-        if (sender.hasPermission("lagxpert.admin")) { // Assuming inspect is an admin command
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.inspect"));
-        }
-        if (sender.hasPermission("lagxpert.abyss")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.abyss"));
-        }
-        if (sender.hasPermission("lagxpert.clearitems")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.clearitems"));
-        }
-        // Each admin line is gated by the same check the handler uses, so nothing
-        // is advertised that the sender cannot actually run.
-        if (sender.hasPermission("lagxpert.admin")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.reload"));
-        }
-        if (canRunAdminSubcommand(sender, "optimize")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.optimize"));
-        }
-        if (canRunAdminSubcommand(sender, "status")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.status"));
-        }
-        if (canRunAdminSubcommand(sender, "emergency")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.emergency"));
-        }
-        if (canRunAdminSubcommand(sender, "profile")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.profile"));
-        }
-        if (canRunAdminSubcommand(sender, "diagnose")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("help.diagnose"));
-        }
-        sender.sendMessage(headerFooter);
-    }
-
-    /**
-     * Handles the /lagxpert reload subcommand.
-     * Reloads all plugin configurations if the sender has the appropriate permission.
-     *
-     * @param sender The CommandSender who issued the command.
-     * @return true if the command was handled.
-     */
-    private boolean handleReload(CommandSender sender) {
-        if (!sender.hasPermission("lagxpert.admin")) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-            return true;
-        }
-
-        // Reload every config file AND re-apply it to every subsystem. Reloading
-        // ConfigManager alone is not enough: several subsystems read their own YAML
-        // directly and would otherwise keep serving startup values.
-        java.util.List<String> failures = LagXpert.getInstance().reloadAllConfigurations();
-
-        if (failures.isEmpty()) {
-            sender.sendMessage(MessageManager.getPrefixedMessage("general.config-reloaded"));
-        } else {
-            java.util.Map<String, Object> placeholders = new java.util.HashMap<>();
-            placeholders.put("count", failures.size());
-            placeholders.put("subsystems", String.join(", ", failures));
-            sender.sendMessage(MessageManager.getPrefixedFormattedMessage(
-                    "general.config-reloaded-partial", placeholders));
-        }
-
-        ActionLogger.getInstance().log(
-                ActionLogger.ActionType.MANUAL_RELOAD,
-                null, null,
-                failures.isEmpty() ? "Full reload" : "Reload with failures: " + failures,
-                1, "player:" + sender.getName(), failures.isEmpty(), 0);
-
-        if (LagXpert.getInstance() != null) {
-            LagXpert.getInstance().getLogger().info("LagXpert configurations reloaded by " + sender.getName() + ".");
-        }
-        return true;
-    }
+    // ─── Tab completion ─────────────────────────────────────────────────
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
-            // Provide tab completion for the root subcommands, filtered by what the user is typing.
-            String currentArg = args[0].toLowerCase();
-            List<String> completions = new ArrayList<>();
-            for (String sub : ROOT_SUBCOMMANDS) {
-                if (!sub.toLowerCase().startsWith(currentArg)) {
-                    continue;
+            List<String> names = new ArrayList<>();
+            SUBCOMMANDS.forEach((name, permission) -> {
+                if (has(sender, permission) && !name.equals("tp")) {
+                    names.add(name);
                 }
-                // Only suggest what the sender can actually run. The check must match
-                // the one performed at execution time, otherwise the command is
-                // advertised and then refused.
-                if (ADMIN_SUBCOMMANDS.contains(sub)) {
-                    if (canRunAdminSubcommand(sender, sub)) {
-                        completions.add(sub);
-                    }
-                } else { // help, chunkload
-                    completions.add(sub);
-                }
-            }
-            return completions;
+            });
+            return matching(args[0], names);
         }
-
-        // Tab completion for /lagxpert profile <name|list|revert>
-        if (args[0].equalsIgnoreCase("profile") && args.length == 2) {
-            ProfileManager manager = ProfileManager.getInstance();
-            if (!sender.hasPermission(manager.getRequiredPermission())) {
+        String name = args[0].toLowerCase(Locale.ROOT);
+        String permission = SUBCOMMANDS.get(name);
+        if (permission == null || !has(sender, permission)) {
+            return Collections.emptyList();
+        }
+        String current = args[args.length - 1];
+        switch (name) {
+            case "diagnose":
+                return args.length == 2 ? matching(current, Arrays.asList("refresh", "chat")) : Collections.emptyList();
+            case "emergency":
+                return args.length == 2 ? matching(current, Collections.singletonList("force-normal"))
+                        : Collections.emptyList();
+            case "tps":
+                return args.length == 2 ? matching(current, TPSCommand.SUBCOMMANDS) : Collections.emptyList();
+            case "profile":
+                if (args.length == 2) {
+                    List<String> options = new ArrayList<>(ProfileManager.getInstance().getProfileNames());
+                    options.add("list");
+                    options.add("revert");
+                    return matching(current, options);
+                }
+                return args.length == 3 && ProfileManager.getInstance().getProfileNames()
+                        .contains(args[1].toLowerCase(Locale.ROOT))
+                        ? matching(current, Arrays.asList("30", "60", "120")) : Collections.emptyList();
+            case "inspect":
+            case "tp":
+                return position(sender, args.length - 1, current);
+            default:
                 return Collections.emptyList();
+        }
+    }
+
+    /** Chunk x, chunk z and world, with the player's own position as suggestion. */
+    private static List<String> position(CommandSender sender, int argument, String current) {
+        if (argument == 3) {
+            List<String> worlds = new ArrayList<>();
+            for (World world : Bukkit.getWorlds()) {
+                worlds.add(world.getName());
             }
-            List<String> options = new ArrayList<>(manager.getProfileNames());
-            options.add("list");
-            options.add("revert");
-            String current = args[1].toLowerCase();
-            return options.stream()
-                    .filter(o -> o.toLowerCase().startsWith(current))
-                    .collect(Collectors.toList());
+            return matching(current, worlds);
         }
-
-        // Tab completion for /lagxpert diagnose <chat|refresh>
-        if (args[0].equalsIgnoreCase("diagnose") && args.length == 2
-                && canRunAdminSubcommand(sender, "diagnose")) {
-            String current = args[1].toLowerCase();
-            return Arrays.asList("chat", "refresh").stream()
-                    .filter(o -> o.startsWith(current))
-                    .collect(Collectors.toList());
+        if (argument > 3 || !(sender instanceof Player)) {
+            return Collections.emptyList();
         }
+        org.bukkit.Location location = ((Player) sender).getLocation();
+        return matching(current, Collections.singletonList(String.valueOf(
+                (argument == 1 ? location.getBlockX() : location.getBlockZ()) >> 4)));
+    }
 
-        // Tab completion for /lagxpert emergency <status|force-normal>
-        if (args[0].equalsIgnoreCase("emergency") && args.length == 2
-                && sender.hasPermission("lagxpert.admin.emergency")) {
-            String current = args[1].toLowerCase();
-            return Arrays.asList("status", "force-normal").stream()
-                    .filter(o -> o.startsWith(current))
-                    .collect(Collectors.toList());
-        }
-
-        // Tab completion for /lagxpert inspect <x> <z> [world]
-        if (args[0].equalsIgnoreCase("inspect") && sender.hasPermission("lagxpert.admin")) {
-            if (args.length == 2) { // Suggesting <x> (placeholder text)
-                return Collections.singletonList("<x>");
-            } else if (args.length == 3) { // Suggesting <z> (placeholder text)
-                return Collections.singletonList("<z>");
-            } else if (args.length == 4) { // Suggesting actual [world_name]
-                List<String> worldNames = new ArrayList<>();
-                for (World world : Bukkit.getWorlds()) {
-                    worldNames.add(world.getName());
-                }
-                String currentWorldArg = args[3].toLowerCase();
-                return worldNames.stream()
-                        .filter(name -> name.toLowerCase().startsWith(currentWorldArg))
-                        .collect(Collectors.toList());
+    static List<String> matching(String typed, Collection<String> options) {
+        List<String> result = new ArrayList<>();
+        for (String option : options) {
+            if (option.toLowerCase(Locale.ROOT).startsWith(typed.toLowerCase(Locale.ROOT))) {
+                result.add(option);
             }
         }
-        return Collections.emptyList(); // No further tab completions by default.
+        return result;
     }
 }

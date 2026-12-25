@@ -1,337 +1,362 @@
 package me.koyere.lagxpert.monitoring;
 
-import me.koyere.lagxpert.LagXpert;
 import me.koyere.lagxpert.system.EmergencyController;
 import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.utils.PlatformDetector;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
+import me.koyere.lagxpert.utils.ServerCompat;
 import org.bukkit.Bukkit;
-import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.entity.Player;
+import org.bukkit.scheduler.BukkitTask;
 
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
-import java.util.Queue;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Locale;
 
 /**
- * Real-time TPS (Ticks Per Second) monitoring system.
+ * Measures how well the server keeps up.
  *
- * Uses server-reported TPS via Bukkit.getTPS() as the primary source
- * (available on Paper/Spigot 1.16+). Falls back to manual calculation
- * via System.nanoTime() on pure Bukkit servers.
+ * A one-tick heartbeat counts the ticks that really happened in each second of
+ * wall-clock time and times the gap between them. That works identically on every
+ * platform, reacts within seconds (the server's own figure is a one minute
+ * average) and catches individual freezes.
  *
- * Fed into EmergencyController for state evaluation.
+ * On Folia each region ticks on its own, so a healthy global heartbeat proves
+ * nothing. There, every second is recorded as the TPS of the slowest region that
+ * has a player in it.
  */
-public class TPSMonitor extends BukkitRunnable {
+public final class TPSMonitor implements Runnable {
 
     private static final double TARGET_TPS = 20.0;
-    private static final long TARGET_TICK_TIME_NS = 50_000_000L;
+    private static final long SECOND_NANOS = 1_000_000_000L;
+    private static final int CURRENT_WINDOW_SECONDS = 5;
+
+    /** Nothing is recorded this long after the first tick: a starting server is always slow. */
+    private static final long STARTUP_GRACE_NANOS = 15 * SECOND_NANOS;
+
+    /** Spikes further apart than this are unrelated and do not add up to an alert. */
+    private static final long SPIKE_SERIES_MS = 30_000L;
 
     private static TPSMonitor instance;
 
-    // Whether server-reported TPS API is available
-    private boolean serverTPSAvailable = true;
+    private BukkitTask task;
+    private final boolean regionised = PlatformDetector.isFolia();
+    private final int evaluationInterval;
+    private final int shortWindow;
+    private final int mediumWindow;
+    private final int longWindow;
 
-    // Fallback: manual TPS calculation via tick history
-    private final AtomicLong lastTickTime = new AtomicLong(System.nanoTime());
-    private final Queue<TickData> tickHistory = new ArrayDeque<>();
+    // One entry per completed second. Written only by the heartbeat thread.
+    private final float[] seconds;
+    private int recordedSeconds = 0;
+    private int nextSecond = 0;
 
-    // TPS calculation windows
-    private int shortTermWindow;
-    private int mediumTermWindow;
-    private int longTermWindow;
+    /** The first tick, not the moment the plugin loads: worlds may still take minutes then. */
+    private long firstTickAt;
+    private boolean ticking = false;
+    private boolean warmedUp = false;
+    private long secondStartedAt;
+    private long lastTickAt;
+    private int ticksThisSecond = 0;
+    private int ticksUntilEvaluation;
 
-    // Current TPS values
+    private long lastGcMillis = collectionMillis();
+    private int lastChunkCount = -1;
+
     private volatile double currentTPS = TARGET_TPS;
     private volatile double shortTermTPS = TARGET_TPS;
     private volatile double mediumTermTPS = TARGET_TPS;
     private volatile double longTermTPS = TARGET_TPS;
-
-    // Performance statistics
-    private volatile long totalTicks = 0;
-    private volatile double averageTickTime = TARGET_TICK_TIME_NS / 1_000_000.0;
+    private volatile double averageTickTime = 50.0;
     private volatile double maxTickTime = 0.0;
     private volatile double minTickTime = Double.MAX_VALUE;
+    private volatile long totalTicks = 0;
 
-    // Lag spike tracking
-    private final List<LagSpike> recentLagSpikes = Collections.synchronizedList(new ArrayList<>());
-    private volatile int consecutiveLagSpikes = 0;
-    private volatile long lastLagSpikeAlertTime = 0;
-    private static final long LAG_SPIKE_MIN_ALERT_INTERVAL_MS = 5000;
+    private final Deque<LagSpike> spikes = new ArrayDeque<>();
+    private int spikesInSeries = 0;
+    private long lastSpikeAt = 0;
 
-    private static class TickData {
-        private final long timestamp;
-        private final double tickTime;
-        TickData(long timestamp, double tickTime) {
-            this.timestamp = timestamp;
-            this.tickTime = tickTime;
-        }
-        long getTimestamp() { return timestamp; }
-        double getTickTime() { return tickTime; }
-    }
-
+    /** One freeze: a tick that took longer than the configured threshold. */
     public static class LagSpike {
         private final long timestamp;
         private final double duration;
-        private final double tickTime;
         private final String possibleCause;
-        public LagSpike(long timestamp, double duration, double tickTime, String possibleCause) {
+
+        public LagSpike(long timestamp, double duration, String possibleCause) {
             this.timestamp = timestamp;
             this.duration = duration;
-            this.tickTime = tickTime;
             this.possibleCause = possibleCause;
         }
+
         public long getTimestamp() { return timestamp; }
+
+        /** Length of the freeze in milliseconds. */
         public double getDuration() { return duration; }
-        public double getTickTime() { return tickTime; }
+
+        /** Same value as {@link #getDuration()}, kept for existing callers. */
+        public double getTickTime() { return duration; }
+
         public String getPossibleCause() { return possibleCause; }
     }
 
     private TPSMonitor() {
-        loadConfiguration();
-    }
-
-    public static TPSMonitor getInstance() {
-        if (instance == null) {
-            instance = new TPSMonitor();
-        }
-        return instance;
+        evaluationInterval = Math.max(1, ConfigManager.getTPSUpdateIntervalTicks());
+        ticksUntilEvaluation = evaluationInterval;
+        shortWindow = Math.max(CURRENT_WINDOW_SECONDS, ConfigManager.getTPSShortTermWindow());
+        mediumWindow = Math.max(shortWindow, ConfigManager.getTPSMediumTermWindow());
+        longWindow = Math.max(mediumWindow, ConfigManager.getTPSLongTermWindow());
+        seconds = new float[longWindow];
     }
 
     public static void startMonitoring() {
-        if (instance != null && !instance.isCancelled()) {
-            instance.cancel();
+        TPSMonitor previous = instance;
+        stopMonitoring();
+        TPSMonitor monitor = new TPSMonitor();
+        if (previous != null && previous.seconds.length == monitor.seconds.length) {
+            monitor.continueFrom(previous);
         }
-        instance = new TPSMonitor();
-        int updateInterval = ConfigManager.getTPSUpdateIntervalTicks();
-        instance.runTaskTimer(LagXpert.getInstance(), 1L, updateInterval);
+        instance = monitor;
+        monitor.task = SchedulerWrapper.runTaskTimer(monitor, 1L, 1L);
     }
 
     public static void stopMonitoring() {
         if (instance != null) {
-            instance.cancel();
+            if (instance.task != null) {
+                instance.task.cancel();
+            }
             instance = null;
         }
     }
 
-    private void loadConfiguration() {
-        shortTermWindow = ConfigManager.getTPSShortTermWindow();
-        mediumTermWindow = ConfigManager.getTPSMediumTermWindow();
-        longTermWindow = ConfigManager.getTPSLongTermWindow();
+    /** Keeps the measurements when the configuration is reloaded. */
+    private void continueFrom(TPSMonitor previous) {
+        System.arraycopy(previous.seconds, 0, seconds, 0, seconds.length);
+        warmedUp = previous.warmedUp;
+        recordedSeconds = previous.recordedSeconds;
+        nextSecond = previous.nextSecond;
+        totalTicks = previous.totalTicks;
+        maxTickTime = previous.maxTickTime;
+        minTickTime = previous.minTickTime;
+        currentTPS = previous.currentTPS;
+        shortTermTPS = previous.shortTermTPS;
+        mediumTermTPS = previous.mediumTermTPS;
+        longTermTPS = previous.longTermTPS;
+        synchronized (previous.spikes) {
+            spikes.addAll(previous.spikes);
+        }
     }
 
     @Override
     public void run() {
+        long now = System.nanoTime();
+        if (!ticking) {
+            ticking = true;
+            firstTickAt = now;
+            secondStartedAt = now;
+            lastTickAt = now;
+            return;
+        }
+        if (!warmedUp && now - firstTickAt > STARTUP_GRACE_NANOS) {
+            warmedUp = true;
+            secondStartedAt = lastTickAt;
+            ticksThisSecond = 0;
+        }
+        double gapMillis = (now - lastTickAt) / 1_000_000.0;
+        lastTickAt = now;
         totalTicks++;
+        ticksThisSecond++;
 
-        if (serverTPSAvailable) {
-            readServerTPS();
-        } else {
-            calculateManualTPS();
-        }
-
-        // Detect lag spikes based on current TPS
-        detectLagSpikes();
-
-        // Memory usage for EmergencyController
-        long maxMemory = Runtime.getRuntime().maxMemory();
-        long totalMemory = Runtime.getRuntime().totalMemory();
-        long freeMemory = Runtime.getRuntime().freeMemory();
-        long usedMemory = totalMemory - freeMemory;
-        double memoryUsagePercent = (maxMemory > 0) ? ((double) usedMemory / maxMemory) * 100.0 : 0.0;
-
-        int onlinePlayers = Bukkit.getOnlinePlayers().size();
-        EmergencyController.getInstance().evaluate(shortTermTPS, memoryUsagePercent,
-                onlinePlayers, onlinePlayers);
-    }
-
-    /**
-     * Reads TPS directly from the server API via reflection (Paper/Spigot).
-     * Provides accurate TPS unaffected by scheduler delays.
-     * Falls back to manual calculation on API failure.
-     */
-    private void readServerTPS() {
-        try {
-            java.lang.reflect.Method getTPSMethod = Bukkit.getServer().getClass().getMethod("getTPS");
-            double[] tpsArray = (double[]) getTPSMethod.invoke(Bukkit.getServer());
-            if (tpsArray != null && tpsArray.length >= 3) {
-                serverTPSAvailable = true;
-                shortTermTPS = Math.min(tpsArray[0], TARGET_TPS);
-                mediumTermTPS = Math.min(tpsArray[1], TARGET_TPS);
-                longTermTPS = Math.min(tpsArray[2], TARGET_TPS);
-                currentTPS = shortTermTPS;
-                averageTickTime = shortTermTPS > 0 ? 1000.0 / shortTermTPS : 1000.0;
-                if (averageTickTime > maxTickTime) maxTickTime = averageTickTime;
-                if (averageTickTime < minTickTime) minTickTime = averageTickTime;
-            }
-        } catch (Exception e) {
-            serverTPSAvailable = false;
-            calculateManualTPS();
-        }
-    }
-
-    /**
-     * Fallback: manual TPS calculation using System.nanoTime() between task runs.
-     * Only used when server-reported TPS is unavailable (pure Bukkit).
-     */
-    private void calculateManualTPS() {
-        long currentTime = System.nanoTime();
-        long lastTime = lastTickTime.getAndSet(currentTime);
-
-        if (lastTime == 0) return;
-
-        double tickTimeMs = (currentTime - lastTime) / 1_000_000.0;
-        long timestampSeconds = System.currentTimeMillis() / 1000;
-
-        if (tickTimeMs > maxTickTime) maxTickTime = tickTimeMs;
-        if (tickTimeMs < minTickTime) minTickTime = tickTimeMs;
-
-        synchronized (tickHistory) {
-            tickHistory.offer(new TickData(timestampSeconds, tickTimeMs));
-            long cutoffTime = timestampSeconds - longTermWindow;
-            while (!tickHistory.isEmpty() && tickHistory.peek().getTimestamp() < cutoffTime) {
-                tickHistory.poll();
+        if (warmedUp) {
+            maxTickTime = Math.max(maxTickTime, gapMillis);
+            minTickTime = Math.min(minTickTime, gapMillis);
+            if (gapMillis >= ConfigManager.getLagDetectionThreshold() && ConfigManager.isLagDetectionEnabled()) {
+                recordSpike(gapMillis);
             }
         }
 
-        currentTPS = calculateTPSForWindow(5);
-        shortTermTPS = calculateTPSForWindow(shortTermWindow);
-        mediumTermTPS = calculateTPSForWindow(mediumTermWindow);
-        longTermTPS = calculateTPSForWindow(longTermWindow);
+        if (warmedUp && now - secondStartedAt >= SECOND_NANOS) {
+            completeSecond(now);
+        }
 
-        averageTickTime = (averageTickTime * (totalTicks - 1) + tickTimeMs) / totalTicks;
-    }
-
-    private double calculateTPSForWindow(int windowSeconds) {
-        synchronized (tickHistory) {
-            if (tickHistory.isEmpty()) return TARGET_TPS;
-
-            long currentTime = System.currentTimeMillis() / 1000;
-            long startTime = currentTime - windowSeconds;
-            int tickCount = 0;
-
-            for (TickData tick : tickHistory) {
-                if (tick.getTimestamp() >= startTime) tickCount++;
-            }
-
-            if (tickCount == 0) return TARGET_TPS;
-
-            double actualWindow = Math.min(windowSeconds,
-                    currentTime - tickHistory.peek().getTimestamp());
-            if (actualWindow <= 0) return TARGET_TPS;
-
-            return Math.min(tickCount / actualWindow, TARGET_TPS);
+        if (--ticksUntilEvaluation <= 0) {
+            ticksUntilEvaluation = evaluationInterval;
+            evaluate();
         }
     }
 
-    /**
-     * Detects lag spikes based on short-term TPS.
-     * Only fires max once every 5 seconds to prevent spam.
-     */
-    private void detectLagSpikes() {
-        if (!ConfigManager.isLagDetectionEnabled()) return;
+    /** Files the elapsed time as one or more seconds; a five second freeze is five bad seconds. */
+    private void completeSecond(long now) {
+        double elapsed = (now - secondStartedAt) / (double) SECOND_NANOS;
+        double tps = regionised ? slowestRegionTps() : ticksThisSecond / elapsed;
+        int whole = Math.max(1, (int) Math.min(elapsed, longWindow));
+        for (int i = 0; i < whole; i++) {
+            seconds[nextSecond] = (float) tps;
+            nextSecond = (nextSecond + 1) % seconds.length;
+            recordedSeconds = Math.min(recordedSeconds + 1, seconds.length);
+        }
+        secondStartedAt = now;
+        ticksThisSecond = 0;
+        lastGcMillis = collectionMillis();
+        lastChunkCount = regionised ? -1 : ServerCompat.getTotalLoadedChunks();
+    }
 
-        double lagThresholdTPS = 1000.0 / ConfigManager.getLagDetectionThreshold();
-        int consecutiveThreshold = ConfigManager.getConsecutiveLagSpikesThreshold();
+    private void evaluate() {
+        currentTPS = averageOver(CURRENT_WINDOW_SECONDS);
+        shortTermTPS = averageOver(shortWindow);
+        mediumTermTPS = averageOver(mediumWindow);
+        longTermTPS = averageOver(longWindow);
 
-        if (shortTermTPS < lagThresholdTPS) {
-            consecutiveLagSpikes++;
+        double reported = ServerCompat.getAverageTickMillis();
+        averageTickTime = reported >= 0 ? reported : 1000.0 / Math.max(currentTPS, 0.1);
 
-            // Rate-limit: only create spike entries max every 5 seconds
-            long now = System.currentTimeMillis();
-            if (now - lastLagSpikeAlertTime < LAG_SPIKE_MIN_ALERT_INTERVAL_MS) {
-                return;
-            }
-            lastLagSpikeAlertTime = now;
-
-            String possibleCause = analyzeLagSpikeCause(shortTermTPS);
-            LagSpike spike = new LagSpike(now, 0, 1000.0 / Math.max(shortTermTPS, 0.1), possibleCause);
-
-            synchronized (recentLagSpikes) {
-                recentLagSpikes.add(spike);
-                int maxSpikes = ConfigManager.getMaxTrackedLagSpikes();
-                while (recentLagSpikes.size() > maxSpikes) {
-                    recentLagSpikes.remove(0);
-                }
-            }
-
-            if (consecutiveLagSpikes >= consecutiveThreshold) {
-                PerformanceTracker.getInstance().handleLagSpikeAlert(spike, consecutiveLagSpikes);
-            }
-        } else {
-            consecutiveLagSpikes = 0;
+        if (warmedUp) {
+            int online = Bukkit.getOnlinePlayers().size();
+            EmergencyController.getInstance().evaluate(
+                    currentTPS, ServerCompat.getMemoryPressurePercent(), online, online);
         }
     }
 
-    private String analyzeLagSpikeCause(double tps) {
-        if (!ConfigManager.shouldAutoAnalyzeLagSpikes()) return "Unknown";
-        if (tps < 5) return "Severe lag — possible plugin issue or world generation";
-        if (tps < 10) return "Major lag — possible chunk loading or entity processing";
-        if (tps < 15) return "Moderate lag — possible redstone or mob farms";
-        return "Minor lag — normal server fluctuation";
+    private double averageOver(int window) {
+        int count = Math.min(window, recordedSeconds);
+        if (count == 0) {
+            return TARGET_TPS;
+        }
+        double sum = 0;
+        for (int i = 1; i <= count; i++) {
+            sum += seconds[Math.floorMod(nextSecond - i, seconds.length)];
+        }
+        return Math.min(TARGET_TPS, sum / count);
     }
 
-    // Public getters
+    private double slowestRegionTps() {
+        double slowest = TARGET_TPS;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            double tps = ServerCompat.getRegionTps(player.getLocation());
+            if (tps >= 0) {
+                slowest = Math.min(slowest, tps);
+            }
+        }
+        return slowest;
+    }
+
+    private void recordSpike(double millis) {
+        long now = System.currentTimeMillis();
+        spikesInSeries = now - lastSpikeAt <= SPIKE_SERIES_MS ? spikesInSeries + 1 : 1;
+        lastSpikeAt = now;
+
+        LagSpike spike = new LagSpike(now, millis, findCause(millis));
+        synchronized (spikes) {
+            spikes.addLast(spike);
+            while (spikes.size() > Math.max(1, ConfigManager.getMaxTrackedLagSpikes())) {
+                spikes.removeFirst();
+            }
+        }
+        if (spikesInSeries >= ConfigManager.getConsecutiveLagSpikesThreshold()) {
+            PerformanceTracker.getInstance().handleLagSpikeAlert(spike, spikesInSeries);
+        }
+    }
+
+    /** Only names a cause that was measured during the freeze. */
+    private String findCause(double millis) {
+        if (!ConfigManager.shouldAutoAnalyzeLagSpikes()) {
+            return "Not analysed";
+        }
+        long gcMillis = collectionMillis() - lastGcMillis;
+        if (gcMillis >= millis * 0.5) {
+            return "Garbage collection paused the server for " + gcMillis + " ms (memory pressure)";
+        }
+        if (lastChunkCount >= 0) {
+            int loaded = ServerCompat.getTotalLoadedChunks() - lastChunkCount;
+            if (loaded >= 50) {
+                return "Chunk loading: " + loaded + " chunks were loaded in about a second";
+            }
+        }
+        return "One slow tick (entities, redstone or a plugin) - a spark profile names it exactly";
+    }
+
+    /** Total stop-the-world collection time. Concurrent phases do not pause the server. */
+    private static long collectionMillis() {
+        long total = 0;
+        for (GarbageCollectorMXBean bean : ManagementFactory.getGarbageCollectorMXBeans()) {
+            String name = bean.getName().toLowerCase(Locale.ROOT);
+            if (!name.contains("concurrent") && !name.contains("cycles")) {
+                total += Math.max(0, bean.getCollectionTime());
+            }
+        }
+        return total;
+    }
+
+    // ─── Readings ───────────────────────────────────────────────────────
+
+    /** Average of the last five seconds. On Folia, of the slowest region with players. */
     public static double getCurrentTPS() {
-        return instance != null ? instance.currentTPS : TARGET_TPS;
+        TPSMonitor monitor = instance;
+        return monitor != null ? monitor.currentTPS : TARGET_TPS;
     }
 
     public static double getShortTermTPS() {
-        return instance != null ? instance.shortTermTPS : TARGET_TPS;
+        TPSMonitor monitor = instance;
+        return monitor != null ? monitor.shortTermTPS : TARGET_TPS;
     }
 
     public static double getMediumTermTPS() {
-        return instance != null ? instance.mediumTermTPS : TARGET_TPS;
+        TPSMonitor monitor = instance;
+        return monitor != null ? monitor.mediumTermTPS : TARGET_TPS;
     }
 
     public static double getLongTermTPS() {
-        return instance != null ? instance.longTermTPS : TARGET_TPS;
+        TPSMonitor monitor = instance;
+        return monitor != null ? monitor.longTermTPS : TARGET_TPS;
     }
 
+    /**
+     * Milliseconds of work per tick where the server reports it (Paper). Elsewhere
+     * the average time between ticks, which never drops below 50.
+     */
     public static double getAverageTickTime() {
-        return instance != null ? instance.averageTickTime : TARGET_TICK_TIME_NS / 1_000_000.0;
+        TPSMonitor monitor = instance;
+        return monitor != null ? monitor.averageTickTime : 50.0;
     }
 
+    /** Longest time between two ticks since start or the last reset. */
     public static double getMaxTickTime() {
-        return instance != null ? instance.maxTickTime : 0.0;
+        TPSMonitor monitor = instance;
+        return monitor != null ? monitor.maxTickTime : 0.0;
     }
 
     public static double getMinTickTime() {
-        return instance != null ? instance.minTickTime : TARGET_TICK_TIME_NS / 1_000_000.0;
+        TPSMonitor monitor = instance;
+        return monitor != null && monitor.minTickTime != Double.MAX_VALUE ? monitor.minTickTime : 50.0;
     }
 
     public static long getTotalTicks() {
-        return instance != null ? instance.totalTicks : 0;
+        TPSMonitor monitor = instance;
+        return monitor != null ? monitor.totalTicks : 0;
     }
 
     public static List<LagSpike> getRecentLagSpikes() {
-        if (instance == null) return Collections.emptyList();
-        synchronized (instance.recentLagSpikes) {
-            return new ArrayList<>(instance.recentLagSpikes);
+        TPSMonitor monitor = instance;
+        if (monitor == null) {
+            return Collections.emptyList();
+        }
+        synchronized (monitor.spikes) {
+            return new ArrayList<>(monitor.spikes);
         }
     }
 
-    public static String getTPSReport() {
-        if (instance == null) return "TPS Monitor not initialized";
-        return String.format(
-                "TPS: Current: %.2f, 1m: %.2f, 5m: %.2f, 15m: %.2f | " +
-                        "Tick: Avg: %.2fms, Max: %.2fms | Total Ticks: %d",
-                getCurrentTPS(), getShortTermTPS(), getMediumTermTPS(), getLongTermTPS(),
-                getAverageTickTime(), getMaxTickTime(), getTotalTicks());
-    }
-
     public static void resetStatistics() {
-        if (instance != null) {
-            instance.totalTicks = 0;
-            instance.averageTickTime = TARGET_TICK_TIME_NS / 1_000_000.0;
-            instance.maxTickTime = 0.0;
-            instance.minTickTime = Double.MAX_VALUE;
-            instance.consecutiveLagSpikes = 0;
-            synchronized (instance.tickHistory) {
-                instance.tickHistory.clear();
-            }
-            synchronized (instance.recentLagSpikes) {
-                instance.recentLagSpikes.clear();
+        TPSMonitor monitor = instance;
+        if (monitor != null) {
+            monitor.maxTickTime = 0.0;
+            monitor.minTickTime = Double.MAX_VALUE;
+            monitor.totalTicks = 0;
+            synchronized (monitor.spikes) {
+                monitor.spikes.clear();
             }
         }
     }

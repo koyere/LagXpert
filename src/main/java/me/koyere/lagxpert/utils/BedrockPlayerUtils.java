@@ -9,12 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Utility class for detecting and handling Bedrock players through Geyser/Floodgate integration.
- * Provides cross-platform player detection and GUI optimization for Bedrock users.
- * 
- * Performance optimizations:
- * - Caches Bedrock player status to avoid repeated API calls
- * - Uses reflection only once during initialization
- * - Graceful fallback when Geyser/Floodgate are not available
+ * Results are cached until the player leaves.
  */
 public class BedrockPlayerUtils {
     
@@ -52,12 +47,8 @@ public class BedrockPlayerUtils {
             
             initialized = true;
             
-            if (hasBedrockSupport()) {
-                LagXpert.getInstance().getLogger().info("[BedrockPlayerUtils] Bedrock player detection initialized successfully");
-            }
-            
         } catch (Exception e) {
-            LagXpert.getInstance().getLogger().warning("[BedrockPlayerUtils] Failed to initialize Bedrock APIs: " + e.getMessage());
+            LagXpert.getInstance().getLogger().warning("Failed to initialize Bedrock APIs: " + e.getMessage());
         }
     }
     
@@ -74,10 +65,8 @@ public class BedrockPlayerUtils {
             // Get the isBedrockPlayer method
             geyserIsBedrockPlayerMethod = geyserApiClass.getMethod("isBedrockPlayer", UUID.class);
             
-            LagXpert.getInstance().getLogger().info("[BedrockPlayerUtils] Geyser API initialized");
-            
         } catch (Exception e) {
-            LagXpert.getInstance().getLogger().warning("[BedrockPlayerUtils] Failed to initialize Geyser API: " + e.getMessage());
+            LagXpert.getInstance().getLogger().warning("Failed to initialize Geyser API: " + e.getMessage());
         }
     }
     
@@ -94,10 +83,8 @@ public class BedrockPlayerUtils {
             // Get the isFloodgatePlayer method
             floodgateIsFloodgatePlayerMethod = floodgateApiClass.getMethod("isFloodgatePlayer", UUID.class);
             
-            LagXpert.getInstance().getLogger().info("[BedrockPlayerUtils] Floodgate API initialized");
-            
         } catch (Exception e) {
-            LagXpert.getInstance().getLogger().warning("[BedrockPlayerUtils] Failed to initialize Floodgate API: " + e.getMessage());
+            LagXpert.getInstance().getLogger().warning("Failed to initialize Floodgate API: " + e.getMessage());
         }
     }
     
@@ -201,34 +188,6 @@ public class BedrockPlayerUtils {
     }
     
     /**
-     * Checks if GUI optimizations should be applied for this player.
-     * Bedrock players may need different inventory layouts or item handling.
-     */
-    public static boolean shouldUseBedrockOptimizedGUI(Player player) {
-        return isBedrockPlayer(player) && ConfigManager.isBedrockGUIOptimizationEnabled();
-    }
-    
-    /**
-     * Gets the maximum inventory size safe for this player platform.
-     * Bedrock has some limitations compared to Java Edition.
-     */
-    public static int getSafeInventorySize(Player player) {
-        if (isBedrockPlayer(player)) {
-            // Bedrock is more limited in some GUI operations
-            return ConfigManager.getBedrockMaxInventorySize();
-        }
-        return 54; // Standard large chest size for Java
-    }
-    
-    /**
-     * Checks if item NBT data should be simplified for this player.
-     * Bedrock handles NBT differently than Java Edition.
-     */
-    public static boolean shouldSimplifyItemData(Player player) {
-        return isBedrockPlayer(player) && ConfigManager.shouldSimplifyBedrockItemData();
-    }
-    
-    /**
      * Removes a player from the cache when they disconnect.
      * Should be called from a player quit event to prevent memory leaks.
      */
@@ -246,42 +205,9 @@ public class BedrockPlayerUtils {
     }
     
     /**
-     * Gets cache statistics for debugging purposes.
-     */
-    public static String getCacheStats() {
-        int totalCached = bedrockPlayerCache.size();
-        long bedrockCount = bedrockPlayerCache.values().stream().mapToLong(b -> b ? 1 : 0).sum();
-        long javaCount = totalCached - bedrockCount;
-        
-        return String.format("Player Cache: %d total, %d Bedrock, %d Java", totalCached, bedrockCount, javaCount);
-    }
-    
-    /**
      * Checks if any Bedrock support is available.
      */
     public static boolean hasBedrockSupport() {
         return geyserApiInstance != null || floodgateApiInstance != null;
-    }
-    
-    /**
-     * Gets a summary of available Bedrock detection methods.
-     */
-    public static String getBedrockSupportSummary() {
-        StringBuilder summary = new StringBuilder();
-        summary.append("Bedrock Support: ");
-        
-        if (geyserApiInstance != null) {
-            summary.append("Geyser API ");
-        }
-        
-        if (floodgateApiInstance != null) {
-            summary.append("Floodgate API ");
-        }
-        
-        if (!hasBedrockSupport()) {
-            summary.append("None (Fallback detection only)");
-        }
-        
-        return summary.toString();
     }
 }

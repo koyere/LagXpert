@@ -1,394 +1,169 @@
 package me.koyere.lagxpert.gui;
 
 import me.koyere.lagxpert.LagXpert;
-import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.system.LagDiagnosticsEngine;
+import me.koyere.lagxpert.utils.BedrockPlayerUtils;
 import me.koyere.lagxpert.utils.MessageManager;
-import org.bukkit.Bukkit;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
 import org.bukkit.entity.Player;
-import org.bukkit.event.HandlerList;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.logging.Level;
+import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Central manager for all LagXpert GUI operations.
- * Handles registration, initialization, and cleanup of GUI systems.
- * Provides centralized access to all GUI functionalities.
- */
-public class GUIManager {
+/** Opens the menus and makes sure nothing can be taken out of or put into them. */
+public final class GUIManager implements Listener {
 
     private static GUIManager instance;
-    private static boolean initialized = false;
 
-    // GUI instances
-    private ConfigGUI configGUI;
-    private DiagnosticsGUI diagnosticsGUI;
+    private final Map<UUID, Menu> open = new ConcurrentHashMap<>();
 
-    // Track active GUI sessions
-    private final Map<UUID, String> activeSessions = new HashMap<>();
-    private final Map<UUID, Long> sessionStartTimes = new HashMap<>();
-
-    // Configuration
-    private static final long SESSION_TIMEOUT_MS = 300000; // 5 minutes
-    private static final int MAX_CONCURRENT_SESSIONS = 10;
-
-    /**
-     * Private constructor for singleton pattern.
-     */
     private GUIManager() {
-        // Initialize GUI components
-        this.configGUI = new ConfigGUI();
-        this.diagnosticsGUI = new DiagnosticsGUI();
     }
 
-    /**
-     * Gets the singleton instance of GUIManager.
-     *
-     * @return The GUIManager instance
-     */
-    public static GUIManager getInstance() {
+    public static void initialize(LagXpert plugin) {
         if (instance == null) {
             instance = new GUIManager();
+            plugin.getServer().getPluginManager().registerEvents(instance, plugin);
         }
+    }
+
+    public static boolean isInitialized() {
+        return instance != null;
+    }
+
+    public static GUIManager getInstance() {
         return instance;
     }
 
-    /**
-     * Initializes the GUI system by registering event listeners.
-     * Should be called during plugin startup.
-     *
-     * @param plugin The LagXpert plugin instance
-     * @return true if initialization was successful
-     */
-    public static boolean initialize(LagXpert plugin) {
-        if (initialized) {
-            plugin.getLogger().warning("GUIManager is already initialized!");
-            return false;
-        }
-
-        try {
-            GUIManager manager = getInstance();
-
-            // Register event listeners
-            Bukkit.getPluginManager().registerEvents(manager.configGUI, plugin);
-            Bukkit.getPluginManager().registerEvents(manager.diagnosticsGUI, plugin);
-
-            // Start session cleanup task
-            manager.startSessionCleanupTask(plugin);
-
-            initialized = true;
-            plugin.getLogger().info("GUI System initialized successfully");
-            return true;
-
-        } catch (Exception e) {
-            plugin.getLogger().log(Level.SEVERE, "Failed to initialize GUI System", e);
-            return false;
-        }
-    }
-
-    /**
-     * Shuts down the GUI system and cleans up resources.
-     * Should be called during plugin shutdown.
-     */
+    /** Closes every menu, so that no item stays behind when the plugin stops. */
     public static void shutdown() {
-        if (!initialized) return;
-
-        try {
-            GUIManager manager = getInstance();
-
-            // Close all open GUIs
-            manager.closeAllGUIs();
-
-            // Unregister event listeners
-            HandlerList.unregisterAll(manager.configGUI);
-            HandlerList.unregisterAll(manager.diagnosticsGUI);
-
-            // Clear all tracking data
-            manager.activeSessions.clear();
-            manager.sessionStartTimes.clear();
-            DiagnosticsGUI.clearAll();
-
-            initialized = false;
-
-            if (LagXpert.getInstance() != null) {
-                LagXpert.getInstance().getLogger().info("GUI System shut down successfully");
-            }
-
-        } catch (Exception e) {
-            if (LagXpert.getInstance() != null) {
-                LagXpert.getInstance().getLogger().log(Level.SEVERE, "Error during GUI System shutdown", e);
+        if (instance == null) {
+            return;
+        }
+        for (Menu menu : instance.open.values()) {
+            try {
+                // Clearing first: even if the player's thread cannot be reached, the
+                // open window holds nothing that could be taken.
+                menu.getInventory().clear();
+                menu.player.closeInventory();
+            } catch (RuntimeException e) {
+                LagXpert.getInstance().getLogger().fine("Menu not closed: " + e.getMessage());
             }
         }
+        instance.open.clear();
+        instance = null;
     }
 
-    /**
-     * Opens the main configuration GUI for a player.
-     * Includes permission checking and session management.
-     *
-     * @param player The player to open the GUI for
-     * @return true if the GUI was opened successfully
-     */
+    // ─── Opening ────────────────────────────────────────────────────────
+
+    /** The settings menu, or a message when the player may not use it. */
     public boolean openConfigGUI(Player player) {
-        // Check permission
-        if (!player.hasPermission("lagxpert.gui") && !player.hasPermission("lagxpert.admin")) {
-            player.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-            return false;
-        }
-
-        // Check if player already has a GUI open
-        if (hasActiveSession(player)) {
-            player.sendMessage(MessageManager.getPrefixedMessage("gui.already-open"));
-            return false;
-        }
-
-        // Check concurrent session limit
-        if (activeSessions.size() >= MAX_CONCURRENT_SESSIONS) {
-            player.sendMessage(MessageManager.getPrefixedMessage("gui.server-busy"));
-            return false;
-        }
-
-        try {
-            // Start new session
-            startSession(player, "config_main");
-
-            // Open the GUI
-            ConfigGUI.openMainMenu(player);
-
-            player.sendMessage(MessageManager.getPrefixedMessage("gui.opened"));
-            return true;
-
-        } catch (Exception e) {
-            LagXpert.getInstance().getLogger().log(Level.WARNING,
-                    "Failed to open config GUI for player " + player.getName(), e);
-            player.sendMessage(MessageManager.getPrefixedMessage("general.error-occurred"));
-            return false;
-        }
+        return open(new ConfigGUI(player));
     }
 
-    /**
-     * Opens the lag diagnostics interface for a player.
-     *
-     * Unlike {@link #openConfigGUI}, this does not register a manager session.
-     * The diagnostics screens navigate by closing and reopening inventories, and a
-     * manager session would be ended by the first such transition. Diagnostics is
-     * also read-only, so the concurrency limit that protects configuration editing
-     * does not apply.
-     *
-     * @param player      the player to open the interface for
-     * @param forceRescan ignore any recently cached report
-     * @return true if the request was accepted
-     */
-    public boolean openDiagnosticsGUI(Player player, boolean forceRescan) {
-        if (!player.hasPermission("lagxpert.admin")
-                && !player.hasPermission("lagxpert.admin.diagnostics")) {
-            player.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
-            return false;
+    /** The diagnosis; scans first when there is no recent one or a rescan is requested. */
+    public void openDiagnosticsGUI(Player player, boolean rescan) {
+        if (!DiagnosticsGUI.isAllowed(player)) {
+            player.sendMessage(MessageManager.prefixed("general.no-permission"));
+            return;
         }
-
-        try {
-            DiagnosticsGUI.open(player, forceRescan);
-            return true;
-        } catch (Exception e) {
-            LagXpert.getInstance().getLogger().log(Level.WARNING,
-                    "Failed to open diagnostics GUI for player " + player.getName(), e);
-            player.sendMessage(MessageManager.getPrefixedMessage("general.error-occurred"));
-            return false;
-        }
+        player.sendMessage(MessageManager.prefixed("diagnose.scanning"));
+        LagDiagnosticsEngine.getInstance().requestReport(rescan, report ->
+                SchedulerWrapper.executeForEntity(player, () -> open(new DiagnosticsGUI(player, null, report))));
     }
 
-    /**
-     * Closes any open GUI for the specified player.
-     *
-     * @param player The player whose GUI should be closed
-     */
-    public void closeGUI(Player player) {
-        if (hasActiveSession(player)) {
-            player.closeInventory();
-            endSession(player);
-            ConfigGUI.clearPlayerData(player);
-            player.sendMessage(MessageManager.getPrefixedMessage("gui.closed"));
+    /** Shows a menu on the player's own thread. Replaces the one that is open. */
+    boolean open(Menu menu) {
+        Player player = menu.player;
+        if (!menu.isAllowed()) {
+            player.sendMessage(MessageManager.prefixed("general.no-permission"));
+            return false;
         }
+        SchedulerWrapper.executeForEntity(player, () -> {
+            if (!player.isOnline()) {
+                return;
+            }
+            menu.refresh();
+            open.put(player.getUniqueId(), menu);
+            if (player.openInventory(menu.getInventory()) == null) {
+                open.remove(player.getUniqueId(), menu); // Another plugin prevented it.
+            }
+        });
+        return true;
     }
 
-    /**
-     * Closes all open GUIs for all players.
-     * Used during plugin shutdown or reload.
-     */
-    public void closeAllGUIs() {
-        // Create a copy of the keySet to avoid ConcurrentModificationException
-        UUID[] playerIds = activeSessions.keySet().toArray(new UUID[0]);
+    boolean isShowing(Menu menu) {
+        return open.get(menu.player.getUniqueId()) == menu;
+    }
 
-        for (UUID playerId : playerIds) {
-            Player player = Bukkit.getPlayer(playerId);
-            if (player != null && player.isOnline()) {
-                closeGUI(player);
+    // ─── Events ─────────────────────────────────────────────────────────
+
+    /** The menu this inventory belongs to, or null. */
+    private static Menu menuOf(Inventory inventory) {
+        // Containers in the world have a location; asking them for a holder is slow.
+        if (inventory == null || inventory.getLocation() != null) {
+            return null;
+        }
+        InventoryHolder holder = inventory.getHolder();
+        return holder instanceof Menu ? (Menu) holder : null;
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onClick(InventoryClickEvent event) {
+        Menu menu = menuOf(event.getInventory());
+        if (menu == null) {
+            return;
+        }
+        // Also covers shift clicks, number keys, the off-hand key and double clicks
+        // made in the player's own inventory below the menu.
+        event.setCancelled(true);
+        if (event.getClickedInventory() == null || event.getRawSlot() >= menu.getInventory().getSize()
+                || !event.getWhoClicked().getUniqueId().equals(menu.player.getUniqueId())) {
+            return;
+        }
+        int slot = event.getRawSlot();
+        // Windows must not be opened or closed from inside a click event.
+        SchedulerWrapper.runTaskForEntity(menu.player, () -> {
+            if (open.get(menu.player.getUniqueId()) != menu) {
+                return;
+            }
+            if (menu.isAllowed()) {
+                menu.click(slot);
             } else {
-                // Clean up orphaned sessions
-                endSession(playerId);
+                menu.player.closeInventory();
+                menu.player.sendMessage(MessageManager.prefixed("general.no-permission"));
             }
+        });
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onDrag(InventoryDragEvent event) {
+        if (menuOf(event.getInventory()) != null) {
+            event.setCancelled(true);
         }
     }
 
-    /**
-     * Checks if a player has an active GUI session.
-     *
-     * @param player The player to check
-     * @return true if the player has an active session
-     */
-    public boolean hasActiveSession(Player player) {
-        return activeSessions.containsKey(player.getUniqueId());
-    }
-
-    /**
-     * Gets the type of GUI currently open for a player.
-     *
-     * @param player The player to check
-     * @return The GUI type, or null if no GUI is open
-     */
-    public String getActiveGUIType(Player player) {
-        return activeSessions.get(player.getUniqueId());
-    }
-
-    /**
-     * Gets the number of currently active GUI sessions.
-     *
-     * @return The number of active sessions
-     */
-    public int getActiveSessionCount() {
-        return activeSessions.size();
-    }
-
-    /**
-     * Gets session statistics for monitoring purposes.
-     *
-     * @return A map containing session statistics
-     */
-    public Map<String, Object> getSessionStatistics() {
-        Map<String, Object> stats = new HashMap<>();
-        stats.put("active_sessions", activeSessions.size());
-        stats.put("max_concurrent_sessions", MAX_CONCURRENT_SESSIONS);
-        stats.put("session_timeout_minutes", SESSION_TIMEOUT_MS / 60000);
-
-        // Count sessions by type
-        Map<String, Integer> sessionTypes = new HashMap<>();
-        for (String type : activeSessions.values()) {
-            sessionTypes.put(type, sessionTypes.getOrDefault(type, 0) + 1);
-        }
-        stats.put("sessions_by_type", sessionTypes);
-
-        return stats;
-    }
-
-    /**
-     * Starts a new GUI session for a player.
-     *
-     * @param player The player starting the session
-     * @param guiType The type of GUI being opened
-     */
-    private void startSession(Player player, String guiType) {
-        UUID playerId = player.getUniqueId();
-        activeSessions.put(playerId, guiType);
-        sessionStartTimes.put(playerId, System.currentTimeMillis());
-
-        if (LagXpert.getInstance() != null && ConfigManager.isDebugEnabled()) {
-            LagXpert.getInstance().getLogger().info(
-                    "Started GUI session for " + player.getName() + " (type: " + guiType + ")");
+    @EventHandler
+    public void onClose(InventoryCloseEvent event) {
+        Menu menu = menuOf(event.getInventory());
+        if (menu != null) {
+            open.remove(event.getPlayer().getUniqueId(), menu);
         }
     }
 
-    /**
-     * Ends a GUI session for a player.
-     *
-     * @param player The player whose session should end
-     */
-    private void endSession(Player player) {
-        endSession(player.getUniqueId());
-    }
-
-    /**
-     * Ends a GUI session by player UUID.
-     *
-     * @param playerId The UUID of the player whose session should end
-     */
-    private void endSession(UUID playerId) {
-        String sessionType = activeSessions.remove(playerId);
-        Long startTime = sessionStartTimes.remove(playerId);
-
-        if (sessionType != null && startTime != null && LagXpert.getInstance() != null &&
-                ConfigManager.isDebugEnabled()) {
-            long duration = System.currentTimeMillis() - startTime;
-            LagXpert.getInstance().getLogger().info(
-                    "Ended GUI session (type: " + sessionType + ", duration: " + duration + "ms)");
-        }
-    }
-
-    /**
-     * Starts the session cleanup task to handle timed-out sessions.
-     *
-     * @param plugin The LagXpert plugin instance
-     */
-    private void startSessionCleanupTask(LagXpert plugin) {
-        Bukkit.getScheduler().runTaskTimer(plugin, () -> {
-            long currentTime = System.currentTimeMillis();
-
-            // Find expired sessions
-            UUID[] expiredSessions = sessionStartTimes.entrySet().stream()
-                    .filter(entry -> currentTime - entry.getValue() > SESSION_TIMEOUT_MS)
-                    .map(Map.Entry::getKey)
-                    .toArray(UUID[]::new);
-
-            // Clean up expired sessions
-            for (UUID playerId : expiredSessions) {
-                Player player = Bukkit.getPlayer(playerId);
-                if (player != null && player.isOnline()) {
-                    closeGUI(player);
-                    player.sendMessage(MessageManager.getPrefixedMessage("gui.session-expired"));
-                } else {
-                    endSession(playerId);
-                }
-            }
-
-        }, 1200L, 1200L); // Run every minute (1200 ticks)
-    }
-
-    /**
-     * Checks if the GUI system is initialized.
-     *
-     * @return true if the system is initialized
-     */
-    public static boolean isInitialized() {
-        return initialized;
-    }
-    /**
-     * Forces the end of a GUI session for a player.
-     * Called by ConfigGUI when a GUI is closed.
-     *
-     * @param player The player whose session should be forcefully ended
-     */
-    public void forceEndSession(Player player) {
-        UUID playerId = player.getUniqueId();
-
-        if (activeSessions.containsKey(playerId)) {
-            endSession(playerId);
-
-            if (LagXpert.getInstance() != null && ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info(
-                        "Forcefully ended GUI session for " + player.getName());
-            }
-        }
-    }
-    /**
-     * Reloads GUI configurations.
-     * Called when plugin configurations are reloaded.
-     */
-    public void reload() {
-        // Close all existing GUIs to force refresh
-        closeAllGUIs();
-
-        if (LagXpert.getInstance() != null) {
-            LagXpert.getInstance().getLogger().info("GUI System configurations reloaded");
-        }
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        open.remove(event.getPlayer().getUniqueId());
+        BedrockPlayerUtils.removePlayerFromCache(event.getPlayer());
     }
 }

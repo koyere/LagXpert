@@ -1,14 +1,12 @@
-# LagXpert - Scheduled Tasks Configuration
-
-# ⏱ Controls how frequently the AutoChunkScanTask checks loaded chunks to detect overloads.
-# The interval is in server ticks (20 ticks = 1 second).
-#
-# IMPORTANT: This task will only run if the 'auto-chunk-scan' module is enabled
-# in the main 'config.yml' file (modules.auto-chunk-scan: true).
+# LagXpert - Regular chunk scan
+# -----------------------------------------------------------------------------
+# Looks through all loaded chunks. Chunks over the mob limit are thinned out
+# (see mobs.yml), and staff standing in a chunk over a block limit are told.
+# Needs 'modules.auto-chunk-scan: true' in config.yml.
+# -----------------------------------------------------------------------------
 
 task:
-  # Delay in ticks between each automatic scan of loaded chunks near players.
-  # Default: 600 ticks = 30 seconds.
-  # Setting this too low on very large servers with many players could potentially
-  # increase server load, although the task itself has been optimized.
+  # Time between two scans, in ticks (20 ticks = 1 second).
+  # The work is spread over many ticks, so the default suits almost every server.
+  # Raise it if you have thousands of loaded chunks and few mob problems.
   scan-interval-ticks: 600

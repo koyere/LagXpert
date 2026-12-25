@@ -1,214 +1,232 @@
 package me.koyere.lagxpert.system;
 
-import me.koyere.lagxpert.LagXpert;
-import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.config.YamlFiles;
 import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.MessageType;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
+import me.koyere.lagxpert.utils.ServerCompat;
+import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.configuration.file.FileConfiguration;
-import org.bukkit.configuration.file.YamlConfiguration;
-import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.Trident;
+import org.bukkit.event.Cancellable;
+import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.entity.ProjectileLaunchEvent;
-import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.entity.EntityToggleGlideEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRiptideEvent;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.util.Vector;
 
-import java.io.File;
+import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Limits specific abilities like Elytra flight and Trident Riptide usage
- * to prevent server lag from excessive movement/chunk loading.
+ * Limits movement that makes the server load chunks faster than it can: Elytra
+ * flight, by default only while the server is struggling, and optionally Riptide.
  *
- * Fixed in Phase 2:
- *   - Riptide cooldown now properly enforces via velocity cancellation
- *     (PlayerRiptideEvent is not cancellable, so we cancel velocity instead).
- *   - Added ProjectileLaunchEvent hook to block riptide tridents before launch.
- *   - Elytra speed limit uses smoothed velocity check instead of raw delta.
- *   - Cleaned up imports and removed duplicate declarations.
- *   - Added ActionLogger for blocked abilities.
+ * Speed is measured twice a second for players who are gliding and for nobody
+ * else, so there is no listener on player movement.
  */
 public class AbilityLimiter implements Listener {
 
-    private boolean enabled;
-    private double elytraSpeedLimit;
-    private double elytraSlowdownFactor;
-    private long riptideCooldownMs;
-    private boolean disableRiptide;
-    private double riptideReversalFactor;
-    private Set<String> disabledWorlds;
+    private static final String BYPASS = "lagxpert.bypass.abilities";
+    private static final long CHECK_TICKS = 10L;
 
-    // Thread-safe cooldown storage
-    private final Map<UUID, Long> riptideCooldowns = new ConcurrentHashMap<>();
+    /** Faster than this per tick is a teleport, not flight. */
+    private static final double TELEPORT_SPEED = 20.0;
+    private static final double LAGGING_REGION_TPS = 18.0;
+    private static final long NOTICE_INTERVAL_MS = 30_000L;
+    private static final int BLOCKED_RIPTIDE_COOLDOWN_TICKS = 200;
+
+    private volatile boolean enabled;
+    private volatile double elytraSpeedLimit;
+    private volatile boolean elytraOnlyWhenLagging;
+    private volatile int riptideCooldownTicks;
+    private volatile boolean disableRiptide;
+    private volatile Set<String> disabledWorlds = Collections.emptySet();
+
+    private final Map<UUID, GlideWatch> gliding = new ConcurrentHashMap<>();
 
     public AbilityLimiter() {
         reloadConfig();
     }
 
-    public void reloadConfig() {
-        File file = new File(LagXpert.getInstance().getDataFolder(), "abilities.yml");
-        if (!file.exists()) {
-            // Never fail silently: a missing file used to leave this subsystem
-            // permanently disabled with no indication anywhere.
-            LagXpert.getInstance().getLogger().warning(
-                    "[AbilityLimiter] abilities.yml not found. This module will stay disabled. " +
-                            "Restart the server to regenerate it.");
-            return;
+    public synchronized void reloadConfig() {
+        FileConfiguration config = YamlFiles.load("abilities.yml");
+
+        elytraSpeedLimit = config.getDouble("elytra.speed-limit", 1.8);
+        elytraOnlyWhenLagging = config.getBoolean("elytra.only-when-lagging", true);
+        riptideCooldownTicks = (int) Math.min(72_000L, config.getLong("trident.riptide-cooldown", 0) / 50L);
+        disableRiptide = config.getBoolean("trident.disable-riptide", false);
+
+        Set<String> worlds = new HashSet<>();
+        for (String world : config.getStringList("disabled-worlds")) {
+            worlds.add(world.toLowerCase(Locale.ROOT));
         }
-        FileConfiguration config = YamlConfiguration.loadConfiguration(file);
+        disabledWorlds = worlds;
+        enabled = config.getBoolean("enabled", true);
+    }
 
-        this.enabled = config.getBoolean("enabled", true);
-        this.elytraSpeedLimit = config.getDouble("elytra.speed-limit", 1.5);
-        this.elytraSlowdownFactor = config.getDouble("elytra.slowdown-factor", 0.5);
-        this.riptideCooldownMs = config.getLong("trident.riptide-cooldown", 2000);
-        this.disableRiptide = config.getBoolean("trident.disable-riptide", false);
-        this.riptideReversalFactor = config.getDouble("trident.riptide-reversal-factor", -0.5);
+    private boolean appliesTo(Player player) {
+        World world = player.getWorld();
+        return enabled && !disabledWorlds.contains(world.getName().toLowerCase(Locale.ROOT))
+                && !player.hasPermission(BYPASS);
+    }
 
-        this.disabledWorlds = new HashSet<>();
-        List<String> worlds = config.getStringList("disabled-worlds");
-        for (String w : worlds) {
-            this.disabledWorlds.add(w.toLowerCase());
+    // ─── Elytra ─────────────────────────────────────────────────────────
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onToggleGlide(EntityToggleGlideEvent event) {
+        Entity entity = event.getEntity();
+        if (event.isGliding() && entity instanceof Player) {
+            watch((Player) entity);
         }
     }
 
-    @EventHandler(priority = EventPriority.NORMAL)
-    public void onPlayerMove(PlayerMoveEvent event) {
-        if (!enabled) return;
-        Player player = event.getPlayer();
-        if (isDisabledWorld(player.getWorld())) return;
-        if (player.hasPermission("lagxpert.bypass.abilities")) return;
+    /** Players who log in while gliding do not trigger the event above. */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent event) {
+        if (event.getPlayer().isGliding()) {
+            watch(event.getPlayer());
+        }
+    }
 
-        if (player.isGliding()) {
-            // Use velocity magnitude for more accurate speed detection
-            double speed = player.getVelocity().length();
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent event) {
+        gliding.remove(event.getPlayer().getUniqueId());
+    }
 
-            if (speed > elytraSpeedLimit) {
-                event.setCancelled(true);
-                player.setVelocity(player.getVelocity().multiply(elytraSlowdownFactor));
+    private void watch(Player player) {
+        if (enabled && elytraSpeedLimit > 0) {
+            GlideWatch watch = new GlideWatch(player);
+            gliding.put(player.getUniqueId(), watch); // An older watch sees this and ends.
+            watch.scheduleNext();
+        }
+    }
 
-                ActionLogger.getInstance().log(
-                        ActionLogger.ActionType.ABILITY_BLOCKED,
-                        player.getWorld().getName(),
-                        null,
-                        "Elytra speed limited: " + String.format("%.2f", speed) + " > " + elytraSpeedLimit,
-                        0, "auto", true, 0);
+    /** Follows one flight. Every run happens on the thread that owns the player. */
+    private final class GlideWatch implements Runnable {
+        private final Player player;
+        private Location last;
+        private long lastNanos;
+        private int tooFast;
+        private long lastNotice;
 
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().info(
-                            "[AbilityLimiter] Capped elytra speed for " + player.getName() +
-                                    ": " + String.format("%.2f", speed));
-                }
+        GlideWatch(Player player) {
+            this.player = player;
+            remember(player.getLocation(), System.nanoTime());
+        }
+
+        void scheduleNext() {
+            SchedulerWrapper.runTaskForEntityLater(player, this, CHECK_TICKS);
+        }
+
+        private void remember(Location location, long nanos) {
+            last = location;
+            lastNanos = nanos;
+        }
+
+        @Override
+        public void run() {
+            UUID id = player.getUniqueId();
+            if (gliding.get(id) != this) {
+                return;
+            }
+            if (!player.isOnline() || !player.isGliding() || !enabled || elytraSpeedLimit <= 0) {
+                gliding.remove(id, this);
+                return;
+            }
+            Location now = player.getLocation();
+            long nanos = System.nanoTime();
+            if (last.getWorld() == now.getWorld()) {
+                check(now, nanos);
+            }
+            remember(now, nanos);
+            scheduleNext();
+        }
+
+        /**
+         * Clients move 20 times a second even when the server does not, so speed is
+         * measured against real time. Two fast samples in a row are needed, because a
+         * connection hiccup delivers many moves at once.
+         */
+        private void check(Location now, long nanos) {
+            double clientTicks = (nanos - lastNanos) / 50_000_000.0;
+            double dx = now.getX() - last.getX();
+            double dz = now.getZ() - last.getZ();
+            double speed = Math.sqrt(dx * dx + dz * dz) / Math.max(1.0, clientTicks);
+            double limit = elytraSpeedLimit;
+
+            if (speed <= limit || speed > TELEPORT_SPEED) {
+                tooFast = 0;
+                return;
+            }
+            if (++tooFast < 2 || !appliesTo(player) || elytraOnlyWhenLagging && !isLagging(now)) {
+                return;
+            }
+            double scale = limit / (speed * Math.max(1.0, clientTicks));
+            player.setVelocity(new Vector(dx * scale, player.getVelocity().getY(), dz * scale));
+
+            long time = System.currentTimeMillis();
+            if (time - lastNotice > NOTICE_INTERVAL_MS) {
+                lastNotice = time;
+                MessageManager.sendMessage(player, MessageManager.getOrDefault("abilities.elytra-limited",
+                        "&eElytra speed is limited so the server can keep up.", null), MessageType.ACTIONBAR);
+                logBlocked(player, String.format(Locale.ROOT, "Elytra speed limited: %.2f to %.2f blocks per tick",
+                        speed, limit));
             }
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public void onRiptide(PlayerRiptideEvent event) {
-        if (!enabled) return;
-        Player player = event.getPlayer();
-        if (isDisabledWorld(player.getWorld())) return;
-        if (player.hasPermission("lagxpert.bypass.abilities")) return;
-
-        if (disableRiptide) {
-            // PlayerRiptideEvent is NOT cancellable in Spigot API
-            // Workaround: cancel velocity one tick later
-            new BukkitRunnable() {
-                @Override
-                public void run() {
-                    if (player.isOnline()) {
-                        player.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
-                    }
-                }
-            }.runTask(LagXpert.getInstance());
-
-            ActionLogger.getInstance().log(
-                    ActionLogger.ActionType.ABILITY_BLOCKED,
-                    player.getWorld().getName(),
-                    null,
-                    "Riptide disabled for " + player.getName(),
-                    0, "auto", true, 0);
-            return;
+    private static boolean isLagging(Location location) {
+        if (EmergencyController.getInstance().getCurrentState() != EmergencyController.ServerState.NORMAL) {
+            return true;
         }
-
-        if (riptideCooldownMs > 0) {
-            long now = System.currentTimeMillis();
-            Long lastUse = riptideCooldowns.get(player.getUniqueId());
-
-            if (lastUse != null && (now - lastUse) < riptideCooldownMs) {
-                long remainingMs = riptideCooldownMs - (now - lastUse);
-
-                // Cancel velocity next tick (can't cancel RiptideEvent directly)
-                new BukkitRunnable() {
-                    @Override
-                    public void run() {
-                        if (player.isOnline()) {
-                            player.setVelocity(player.getVelocity().multiply(riptideReversalFactor));
-                            String msg = MessageManager.color(
-                                    "&cRiptide on cooldown! &7Wait " +
-                                            (remainingMs / 1000) + "s");
-                            player.sendMessage(msg);
-                        }
-                    }
-                }.runTask(LagXpert.getInstance());
-
-                ActionLogger.getInstance().log(
-                        ActionLogger.ActionType.ABILITY_BLOCKED,
-                        player.getWorld().getName(),
-                        null,
-                        "Riptide cooldown: " + player.getName(),
-                        0, "auto", true, 0);
-
-                if (ConfigManager.isDebugEnabled()) {
-                    LagXpert.getInstance().getLogger().info(
-                            "[AbilityLimiter] Riptide cooldown active for " + player.getName() +
-                                    " (" + remainingMs + "ms remaining)");
-                }
-            } else {
-                riptideCooldowns.put(player.getUniqueId(), now);
-            }
-        }
+        double regionTps = ServerCompat.getRegionTps(location);
+        return regionTps >= 0 && regionTps < LAGGING_REGION_TPS;
     }
+
+    // ─── Riptide ────────────────────────────────────────────────────────
 
     /**
-     * Additional hook: block trident launch if riptide is disabled.
-     * ProjectileLaunchEvent IS cancellable, unlike PlayerRiptideEvent.
+     * The cooldown uses the item cooldown of the game itself: the client shows it
+     * and refuses to charge the trident, so nobody is thrown back in mid-air.
      */
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public void onProjectileLaunch(ProjectileLaunchEvent event) {
-        if (!enabled || !disableRiptide) return;
-        if (!(event.getEntity() instanceof Trident)) return;
-        if (!(event.getEntity().getShooter() instanceof Player)) return;
-
-        Player player = (Player) event.getEntity().getShooter();
-        if (isDisabledWorld(player.getWorld())) return;
-        if (player.hasPermission("lagxpert.bypass.abilities")) return;
-
-        Trident trident = (Trident) event.getEntity();
-        ItemStack item = trident.getItem();
-
-        if (item != null && item.containsEnchantment(Enchantment.RIPTIDE)) {
-            event.setCancelled(true);
-
-            ActionLogger.getInstance().log(
-                    ActionLogger.ActionType.ABILITY_BLOCKED,
-                    player.getWorld().getName(),
-                    null,
-                    "Riptide trident blocked for " + player.getName(),
-                    0, "auto", true, 0);
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onRiptide(PlayerRiptideEvent event) {
+        Player player = event.getPlayer();
+        if (!disableRiptide && riptideCooldownTicks <= 0 || !appliesTo(player)) {
+            return;
         }
+        if (!disableRiptide) {
+            player.setCooldown(Material.TRIDENT, riptideCooldownTicks);
+            return;
+        }
+
+        // Newer servers can cancel the launch; everywhere the client has already started it.
+        Event generic = event;
+        if (generic instanceof Cancellable) {
+            ((Cancellable) generic).setCancelled(true);
+        }
+        player.setCooldown(Material.TRIDENT, Math.max(BLOCKED_RIPTIDE_COOLDOWN_TICKS, riptideCooldownTicks));
+        SchedulerWrapper.runTaskForEntity(player, () -> player.setVelocity(new Vector(0, 0, 0)));
+        MessageManager.sendMessage(player, MessageManager.getOrDefault("abilities.riptide-disabled",
+                "&cRiptide is disabled on this server.", null), MessageType.ACTIONBAR);
+        logBlocked(player, "Riptide launch of " + player.getName() + " stopped");
     }
 
-    private boolean isDisabledWorld(World world) {
-        return disabledWorlds.contains(world.getName().toLowerCase());
+    private static void logBlocked(Player player, String detail) {
+        ActionLogger.getInstance().log(ActionLogger.ActionType.ABILITY_BLOCKED,
+                player.getWorld().getName(), null, detail, 1, "auto", true, 0);
     }
 }

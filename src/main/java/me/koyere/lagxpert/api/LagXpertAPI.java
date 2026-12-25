@@ -1,10 +1,10 @@
 package me.koyere.lagxpert.api;
 
 import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.utils.ServerCompat;
 import org.bukkit.Chunk;
 import org.bukkit.Material;
 import org.bukkit.Tag; // For handling block tags like SHULKER_BOXES
-import org.bukkit.block.Block;
 import org.bukkit.block.BlockState; // For Tile Entities
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
@@ -49,7 +49,7 @@ public class LagXpertAPI {
             return 0;
         }
         int count = 0;
-        for (BlockState blockState : chunk.getTileEntities()) {
+        for (BlockState blockState : ServerCompat.getTileEntities(chunk)) {
             if (blockState.getType() == material) {
                 count++;
             }
@@ -70,7 +70,7 @@ public class LagXpertAPI {
             return 0;
         }
         int count = 0;
-        for (BlockState blockState : chunk.getTileEntities()) {
+        for (BlockState blockState : ServerCompat.getTileEntities(chunk)) {
             if (Tag.SHULKER_BOXES.isTagged(blockState.getType())) {
                 count++;
             }
@@ -93,7 +93,7 @@ public class LagXpertAPI {
         if (chunk == null || !chunk.isLoaded() || material == null) {
             return 0;
         }
-        // LagXpert.getInstance().getLogger().warning("[LagXpertAPI] countAllBlocksOfTypeSlow called for " + material.name() + ". This is a slow operation!");
+        // LagXpert.getInstance().getLogger().warning("countAllBlocksOfTypeSlow called for " + material.name() + ". This is a slow operation!");
         int count = 0;
         int minHeight = chunk.getWorld().getMinHeight();
         int maxHeight = chunk.getWorld().getMaxHeight();

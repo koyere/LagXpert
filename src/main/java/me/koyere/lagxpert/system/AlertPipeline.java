@@ -1,6 +1,7 @@
 package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
+import me.koyere.lagxpert.config.YamlFiles;
 import me.koyere.lagxpert.utils.ConfigManager;
 import me.koyere.lagxpert.utils.MessageManager;
 import me.koyere.lagxpert.utils.MessageType;
@@ -12,26 +13,13 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * AlertPipeline — unified entry point for all LagXpert alerts.
+ * Delivers the plugin's alerts to console and players.
  *
- * Consolidates what was previously three separate cooldown/alert systems:
- *   1. AlertCooldownManager (player-specific cooldowns)
- *   2. alerts.yml cooldown config (per-type cooldowns)
- *   3. monitoring.yml cooldown config (TPS/memory/lag-spike cooldowns)
- *
- * Features:
- *   - Single method for sending any alert
- *   - Global burst protection (max alerts/second)
- *   - Per-player rate limiting
- *   - Per-type + per-context deduplication
- *   - Automatic cooldown enforcement
- *   - Console delivery alongside player delivery
- *   - Emergency mode: bypasses cooldowns for critical alerts
- *
- * Thread-safe. Works with existing MessageManager for i18n.
+ * Every alert passes a global burst limit and a cooldown per receiver, kept per
+ * alert type and context, so a persisting problem is reported once in a while
+ * instead of every time it is noticed. The console counts as a receiver.
  */
 public class AlertPipeline {
 
@@ -41,6 +29,8 @@ public class AlertPipeline {
     public enum AlertLevel {
         DEBUG,
         INFO,
+        /** Good news: worth telling staff in chat, but not a warning. */
+        NOTICE,
         WARNING,
         CRITICAL,
         EMERGENCY
@@ -58,13 +48,15 @@ public class AlertPipeline {
     // Structure: Player UUID → (Alert Key → Timestamp)
     private final Map<UUID, Map<String, Long>> playerCooldowns = new ConcurrentHashMap<>();
 
+    /** Stands for the console in the cooldown map. */
+    private static final UUID CONSOLE = new UUID(0L, 0L);
+
     // Global rate limiting
     private final AtomicInteger alertsThisSecond = new AtomicInteger(0);
     private final AtomicLong secondWindowStart = new AtomicLong(System.currentTimeMillis());
     private int maxAlertsPerSecond = 10;
 
-    // Per-type cooldowns (from config)
-    private final Map<String, Integer> typeCooldowns = new ConcurrentHashMap<>();
+    private volatile int defaultCooldownSeconds = 15;
 
     // Statistics
     private final AtomicLong totalAlertsSent = new AtomicLong(0);
@@ -85,38 +77,10 @@ public class AlertPipeline {
      * Reloads cooldown configuration from alerts.yml.
      */
     public void loadCooldownConfig() {
-        typeCooldowns.clear();
+        this.defaultCooldownSeconds = ConfigManager.getAlertCooldownDefaultSeconds();
 
-        int defaultCooldown = ConfigManager.getAlertCooldownDefaultSeconds();
-
-        // Load per-type cooldowns and global rate limit from alerts.yml
-        try {
-            java.io.File alertsFile = new java.io.File(
-                    LagXpert.getInstance().getDataFolder(), "alerts.yml");
-            if (alertsFile.exists()) {
-                org.bukkit.configuration.file.FileConfiguration config =
-                        org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(alertsFile);
-
-                // Load global rate limit
-                this.maxAlertsPerSecond = config.getInt(
-                        "global-rate-limit.max-alerts-per-second", 10);
-
-                // Load per-type cooldowns
-                if (config.isConfigurationSection("cooldowns.per-type")) {
-                    for (String key : config.getConfigurationSection("cooldowns.per-type")
-                            .getKeys(false)) {
-                        int seconds = config.getInt("cooldowns.per-type." + key, defaultCooldown);
-                        typeCooldowns.put(key, seconds);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            LagXpert.getInstance().getLogger().warning(
-                    "[AlertPipeline] Failed to load per-type cooldowns: " + e.getMessage());
-        }
-
-        // Store default
-        typeCooldowns.putIfAbsent("default", defaultCooldown);
+        // The global rate limit is only used here
+        this.maxAlertsPerSecond = YamlFiles.load("alerts.yml").getInt("global-rate-limit.max-alerts-per-second", 10);
     }
 
     /**
@@ -256,22 +220,22 @@ public class AlertPipeline {
             return false;
         }
 
-        // Global burst protection
-        if (!checkGlobalRateLimit()) {
-            totalAlertsSuppressed.incrementAndGet();
-            return false;
-        }
-
         // Resolve the message text
         String message = resolveMessage(ctx);
         if (message == null || message.isEmpty()) {
             return false;
         }
 
+        // Global burst protection
+        if (!checkGlobalRateLimit()) {
+            totalAlertsSuppressed.incrementAndGet();
+            return false;
+        }
+
         boolean delivered = false;
 
         // Deliver to console
-        if (ctx.isLogToConsole()) {
+        if (ctx.isLogToConsole() && isOffCooldown(CONSOLE, ctx)) {
             deliverToConsole(ctx.getLevel(), message);
             delivered = true;
         }
@@ -371,40 +335,28 @@ public class AlertPipeline {
             return false;
         }
 
-        // EMERGENCY and CRITICAL alerts always bypass cooldowns
-        if (ctx.getLevel() == AlertLevel.EMERGENCY ||
-                ctx.getLevel() == AlertLevel.CRITICAL) {
-            return true;
-        }
-
-        // Check permission if specified
         if (ctx.getPermission() != null && !player.hasPermission(ctx.getPermission())) {
             return false;
         }
+        return isOffCooldown(player.getUniqueId(), ctx);
+    }
 
-        // Get cooldown for this alert type
-        int cooldownSeconds = typeCooldowns.getOrDefault(
-                ctx.getAlertType(),
-                typeCooldowns.getOrDefault("default", 15));
-
-        if (cooldownSeconds <= 0) {
-            return true; // Cooldowns disabled
+    /** Checks the receiver's cooldown for this alert and starts it when it has expired. */
+    private boolean isOffCooldown(UUID receiver, AlertContext ctx) {
+        long cooldownMillis = defaultCooldownSeconds * 1000L;
+        if (cooldownMillis <= 0) {
+            return true;
         }
-
-        String dedupeKey = ctx.getDedupeKey();
-        UUID playerUuid = player.getUniqueId();
         long now = System.currentTimeMillis();
-
-        Map<String, Long> playerMap = playerCooldowns.computeIfAbsent(
-                playerUuid, k -> new ConcurrentHashMap<>());
-
-        Long lastSent = playerMap.get(dedupeKey);
-        if (lastSent != null && (now - lastSent) < (cooldownSeconds * 1000L)) {
-            return false; // On cooldown
+        Map<String, Long> sent = playerCooldowns.computeIfAbsent(receiver, k -> new ConcurrentHashMap<>());
+        if (sent.size() > 200) {
+            sent.values().removeIf(at -> now - at >= cooldownMillis);
         }
-
-        // Update cooldown
-        playerMap.put(dedupeKey, now);
+        Long last = sent.get(ctx.getDedupeKey());
+        if (last != null && now - last < cooldownMillis) {
+            return false;
+        }
+        sent.put(ctx.getDedupeKey(), now);
         return true;
     }
 
@@ -423,6 +375,7 @@ public class AlertPipeline {
             case WARNING:
                 LagXpert.getInstance().getLogger().warning(strippedMessage);
                 break;
+            case NOTICE:
             case INFO:
                 LagXpert.getInstance().getLogger().info(strippedMessage);
                 break;
@@ -451,6 +404,7 @@ public class AlertPipeline {
                 messageType = MessageType.BOTH;
                 break;
             case WARNING:
+            case NOTICE:
                 messageType = MessageType.CHAT;
                 break;
             default:
@@ -488,7 +442,6 @@ public class AlertPipeline {
         stats.put("total_sent", totalAlertsSent.get());
         stats.put("total_suppressed", totalAlertsSuppressed.get());
         stats.put("active_player_cooldowns", playerCooldowns.size());
-        stats.put("type_cooldowns_configured", typeCooldowns.size());
         return stats;
     }
 

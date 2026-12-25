@@ -1,33 +1,41 @@
-# Explosion Controller Configuration
-# Manage and optimize explosions to prevent server crashes and lag.
+# LagXpert - Explosions
+# -----------------------------------------------------------------------------
+# Keeps huge blasts from freezing the server. It only ever makes explosions weaker, and
+# with the default settings normal TNT, creepers, beds and withers behave as in vanilla.
+# -----------------------------------------------------------------------------
 
 enabled: true
 
-# 🔧 Optimization Settings
 settings:
-  # Prevent massive chain reactions by limiting how many TNTs can fuse simultaneously in a chunk
+  # Limit how much TNT can burn at the same time in one chunk. Above the limit,
+  # explosions leave TNT blocks in place instead of lighting them. If machines or plugins
+  # push it to twice the limit, the extra TNT burns out without exploding.
   prevent-chain-reaction: true
-  max-primed-tnt-per-chunk: 20
-  
-  # Clean drops from explosions to prevent item lag
-  # If true, blocks destroyed by explosions won't drop items (except rare ores if configured)
+
+  # Lower it if big TNT blasts still freeze your server. Raise it for large TNT cannons.
+  max-primed-tnt-per-chunk: 400
+
+  # Blocks destroyed by explosions drop nothing. Saves items on the ground.
   disable-explosion-drops: false
-  
-  # If above is false, you can still limit the drop rate (0.0 - 1.0)
-  # 0.3 = 30% of blocks will drop items
-  drop-chance: 0.3
 
-# Blast Radius Clamping
-# Limit the maximum power of explosions to prevent massive terrain damage calculation
+  # Highest share of destroyed blocks that drop an item, from 0.0 to 1.0.
+  # 1.0 = vanilla, 0.3 = at most 30%.
+  drop-chance: 1.0
+
+# Largest explosion radius for each source. Stronger explosions are reduced to this, so
+# the defaults only affect oversized explosions made by plugins or commands. Vanilla:
+# TNT 4, creeper 3, end crystal 6, ghast fireball 1, wither 7.
 radius-limits:
-  tnt: 4.0        # Default Minecraft is 4.0
-  creeper: 3.0    # Default Minecraft is 3.0 (Charged is 6.0)
-  crystal: 6.0    # End Crystal default is 6.0
-  fireball: 1.0   # Ghast fireball default is 1.0
-  wither: 7.0     # Wither spawn/death default is 7.0
-  other: 4.0      # Any other explosion source
+  tnt: 8.0
+  # A charged creeper may reach twice this value.
+  creeper: 6.0
+  crystal: 8.0
+  fireball: 8.0
+  wither: 10.0
+  # Anything else, such as TNT minecarts. Beds and respawn anchors cannot be limited.
+  other: 12.0
 
-# World Settings
-# Disable explosion control in these worlds
-disabled-worlds:
-  - "creative_world"
+# Worlds where nothing in this file applies, for example:
+# disabled-worlds:
+#   - "creative"
+disabled-worlds: []

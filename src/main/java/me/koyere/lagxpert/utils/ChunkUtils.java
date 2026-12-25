@@ -1,300 +1,419 @@
 package me.koyere.lagxpert.utils;
 
-import me.koyere.lagxpert.LagXpert;
 import me.koyere.lagxpert.cache.ChunkDataCache;
+import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Material;
-import org.bukkit.Tag;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Entity;
-import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Player;
 
-import java.util.Arrays;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
-import java.util.HashSet;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.ToIntFunction;
 
 /**
- * Utility class for analyzing chunk data, such as counting entities and blocks.
- * Provides both specific and general-purpose counting methods, with emphasis on performance.
- * Now includes cache integration for improved performance on repeated chunk scans.
+ * Counts what a chunk contains. Everything here must run on the thread that owns
+ * the chunk (the main thread, or the region thread on Folia).
  */
-public class ChunkUtils {
+public final class ChunkUtils {
 
-    // A predefined list of specific entity types for targeted counting.
-    // This list can be modified or made configurable if needed.
-    private static final Set<EntityType> PREDEFINED_MOB_TYPES_TO_COUNT = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            EntityType.ZOMBIE, EntityType.SKELETON, EntityType.CREEPER,
-            EntityType.SPIDER, EntityType.COW, EntityType.SHEEP, EntityType.PIG,
-            EntityType.CHICKEN, EntityType.VILLAGER
-            // Add more types if needed
-    )));
+    private static final Entity[] NO_ENTITIES = new Entity[0];
+    private static final Method ENTITIES_LOADED = findEntitiesLoaded();
+
+    /** Blocks that share one limit in storage.yml. */
+    public enum BlockGroup {
+        HOPPERS("hoppers", "Hoppers", "limits.hopper", true, ConfigManager::getMaxHoppersPerChunk,
+                ConfigManager::shouldAlertOnHoppersLimitReached, ConfigManager::shouldWarnOnHoppersNearLimit),
+        CHESTS("chests", "Chests", "limits.chest", true, ConfigManager::getMaxChestsPerChunk,
+                ConfigManager::shouldAlertOnChestsLimitReached, ConfigManager::shouldWarnOnChestsNearLimit),
+        FURNACES("furnaces", "Furnaces", "limits.furnace", true, ConfigManager::getMaxFurnacesPerChunk,
+                ConfigManager::shouldAlertOnFurnacesLimitReached, ConfigManager::shouldWarnOnFurnacesNearLimit),
+        BLAST_FURNACES("blast_furnaces", "Blast Furnaces", "limits.blast_furnace", true,
+                ConfigManager::getMaxBlastFurnacesPerChunk,
+                ConfigManager::shouldAlertOnBlastFurnacesLimitReached,
+                ConfigManager::shouldWarnOnBlastFurnacesNearLimit),
+        SMOKERS("smokers", "Smokers", "limits.smoker", true, ConfigManager::getMaxSmokersPerChunk,
+                ConfigManager::shouldAlertOnSmokersLimitReached, ConfigManager::shouldWarnOnSmokersNearLimit),
+        BARRELS("barrels", "Barrels", "limits.barrel", true, ConfigManager::getMaxBarrelsPerChunk,
+                ConfigManager::shouldAlertOnBarrelsLimitReached, ConfigManager::shouldWarnOnBarrelsNearLimit),
+        DROPPERS("droppers", "Droppers", "limits.dropper", true, ConfigManager::getMaxDroppersPerChunk,
+                ConfigManager::shouldAlertOnDroppersLimitReached, ConfigManager::shouldWarnOnDroppersNearLimit),
+        DISPENSERS("dispensers", "Dispensers", "limits.dispenser", true, ConfigManager::getMaxDispensersPerChunk,
+                ConfigManager::shouldAlertOnDispensersLimitReached, ConfigManager::shouldWarnOnDispensersNearLimit),
+        SHULKER_BOXES("shulker_boxes", "Shulker Boxes", "limits.shulker_box", true,
+                ConfigManager::getMaxShulkerBoxesPerChunk,
+                ConfigManager::shouldAlertOnShulkerBoxesLimitReached,
+                ConfigManager::shouldWarnOnShulkerBoxesNearLimit),
+        TNT("tnt", "TNT", "limits.tnt", false, ConfigManager::getMaxTntPerChunk,
+                ConfigManager::shouldAlertOnTntLimitReached, ConfigManager::shouldWarnOnTntNearLimit),
+        PISTONS("pistons", "Pistons", "limits.piston", false, ConfigManager::getMaxPistonsPerChunk,
+                ConfigManager::shouldAlertOnPistonsLimitReached, ConfigManager::shouldWarnOnPistonsNearLimit),
+        OBSERVERS("observers", "Observers", "limits.observer", false, ConfigManager::getMaxObserversPerChunk,
+                ConfigManager::shouldAlertOnObserversLimitReached, ConfigManager::shouldWarnOnObserversNearLimit);
+
+        private final String key;
+        private final String englishName;
+        private final String limitMessage;
+        private final boolean blockEntity;
+        private final ToIntFunction<World> limit;
+        private final BooleanSupplier limitAlert;
+        private final BooleanSupplier nearLimitWarning;
+        private final Set<Material> materials = EnumSet.noneOf(Material.class);
+
+        BlockGroup(String key, String englishName, String limitMessage, boolean blockEntity,
+                   ToIntFunction<World> limit, BooleanSupplier limitAlert, BooleanSupplier nearLimitWarning) {
+            this.key = key;
+            this.englishName = englishName;
+            this.limitMessage = limitMessage;
+            this.blockEntity = blockEntity;
+            this.limit = limit;
+            this.limitAlert = limitAlert;
+            this.nearLimitWarning = nearLimitWarning;
+        }
+
+        /** Name used in permissions, event causes and translations, e.g. blast_furnaces. */
+        public String getKey() { return key; }
+
+        /** Translated name from messages.yml. */
+        public String getDisplayName() { return MessageManager.getTranslation(key, englishName); }
+
+        public String getLimitMessage() { return limitMessage; }
+
+        /** True when the server keeps a list of these blocks, which makes counting them cheap. */
+        public boolean isBlockEntity() { return blockEntity; }
+
+        /** Configured limit for the world; 0 or less means unlimited. */
+        public int getLimit(World world) { return limit.applyAsInt(world); }
+
+        public boolean isLimitAlertEnabled() { return limitAlert.getAsBoolean(); }
+
+        public boolean isNearLimitWarningEnabled() { return nearLimitWarning.getAsBoolean(); }
+    }
+
+    private static final Map<Material, BlockGroup> GROUPS = groupMaterials();
+
+    private ChunkUtils() {
+    }
+
+    /** The limit a material counts towards, or null when it is not limited. */
+    public static BlockGroup groupOf(Material material) {
+        return GROUPS.get(material);
+    }
 
     /**
-     * Counts the number of entities in the given chunk that match a predefined list of mob types.
-     * See {@link #PREDEFINED_MOB_TYPES_TO_COUNT}.
-     * This is an efficient operation that uses cache when available.
-     *
-     * @param chunk The chunk to scan. Must not be null and should be loaded.
-     * @return Total count of mobs matching the predefined list. Returns 0 if chunk is null or not loaded.
+     * Sorts materials by name instead of listing them, so that variants added by
+     * newer versions (copper chests, for example) count as well.
      */
-    public static int countSpecificPredefinedMobsInChunk(Chunk chunk) {
+    private static Map<Material, BlockGroup> groupMaterials() {
+        Map<Material, BlockGroup> groups = new EnumMap<>(Material.class);
+        for (Material material : Material.values()) {
+            BlockGroup group = classify(material.name());
+            if (group != null) {
+                groups.put(material, group);
+                group.materials.add(material);
+            }
+        }
+        return groups;
+    }
+
+    private static BlockGroup classify(String name) {
+        if (name.startsWith("LEGACY_")) {
+            return null;
+        }
+        switch (name) {
+            case "HOPPER": return BlockGroup.HOPPERS;
+            case "FURNACE": return BlockGroup.FURNACES;
+            case "BLAST_FURNACE": return BlockGroup.BLAST_FURNACES;
+            case "SMOKER": return BlockGroup.SMOKERS;
+            case "BARREL": return BlockGroup.BARRELS;
+            case "DROPPER": return BlockGroup.DROPPERS;
+            case "DISPENSER": return BlockGroup.DISPENSERS;
+            case "TNT": return BlockGroup.TNT;
+            case "PISTON":
+            case "STICKY_PISTON": return BlockGroup.PISTONS;
+            case "OBSERVER": return BlockGroup.OBSERVERS;
+            case "ENDER_CHEST": return null;
+            default:
+                if (name.equals("CHEST") || name.endsWith("_CHEST")) {
+                    return BlockGroup.CHESTS;
+                }
+                return name.endsWith("SHULKER_BOX") ? BlockGroup.SHULKER_BOXES : null;
+        }
+    }
+
+    // ─── Entities ───────────────────────────────────────────────────────
+
+    /**
+     * Entities of a loaded chunk. Since 1.17 entities load after the chunk, and
+     * asking too early makes Spigot wait for the disk; those chunks count as empty.
+     */
+    public static Entity[] getEntities(Chunk chunk) {
+        if (ENTITIES_LOADED != null) {
+            try {
+                if (Boolean.FALSE.equals(ENTITIES_LOADED.invoke(chunk))) {
+                    return NO_ENTITIES;
+                }
+            } catch (ReflectiveOperationException e) {
+                // Fall through to the plain call.
+            }
+        }
+        return chunk.getEntities();
+    }
+
+    /** True for what counts as a mob: not players, armor stands or player-shaped decorations. */
+    public static boolean isMob(Entity entity) {
+        return entity instanceof LivingEntity && !(entity instanceof Player) && !(entity instanceof ArmorStand)
+                && !entity.getType().name().equals("MANNEQUIN");
+    }
+
+    public static int countAllLivingEntitiesInChunk(Chunk chunk) {
         if (chunk == null || !chunk.isLoaded()) {
             return 0;
         }
+        int count = 0;
+        for (Entity entity : getEntities(chunk)) {
+            if (isMob(entity)) {
+                count++;
+            }
+        }
+        return count;
+    }
 
-        // Check cache first for living entities, then filter for predefined types
-        ChunkDataCache.ChunkData cachedData = ChunkDataCache.getCachedData(chunk);
-        if (cachedData != null && cachedData.isComplete()) {
-            // Cache doesn't store predefined mob counts specifically, so we need to scan entities
-            // This is still faster than full chunk analysis
-            int count = 0;
-            for (Entity entity : chunk.getEntities()) {
-                if (PREDEFINED_MOB_TYPES_TO_COUNT.contains(entity.getType())) {
+    // ─── Blocks ─────────────────────────────────────────────────────────
+
+    /**
+     * Current number of blocks of a group.
+     *
+     * @param except a block to leave out, or null. During a placement the server may
+     *               or may not have added the new block already, depending on version.
+     */
+    public static int countBlocks(Chunk chunk, BlockGroup group, Block except) {
+        int count = 0;
+        if (group.isBlockEntity()) {
+            for (BlockState state : ServerCompat.getTileEntities(chunk)) {
+                if (GROUPS.get(state.getType()) == group && !isAt(state, except)) {
                     count++;
                 }
             }
             return count;
         }
-
-        // No cache available, perform direct count
-        int count = 0;
-        for (Entity entity : chunk.getEntities()) {
-            if (PREDEFINED_MOB_TYPES_TO_COUNT.contains(entity.getType())) {
-                count++;
-            }
+        for (Material material : group.materials) {
+            count += ChunkBlockCounter.count(chunk, material);
         }
         return count;
     }
 
-    /**
-     * Counts all living entities (any type extending LivingEntity) within the given chunk.
-     * This is an efficient operation that uses cache when available.
-     *
-     * @param chunk The chunk to scan. Must not be null and should be loaded.
-     * @return The total number of living entities. Returns 0 if chunk is null or not loaded.
-     */
-    public static int countAllLivingEntitiesInChunk(Chunk chunk) {
-        if (chunk == null || !chunk.isLoaded()) {
-            return 0;
-        }
+    private static boolean isAt(BlockState state, Block block) {
+        return block != null && state.getX() == block.getX() && state.getY() == block.getY()
+                && state.getZ() == block.getZ();
+    }
 
-        // Check cache first
-        ChunkDataCache.ChunkData cachedData = ChunkDataCache.getCachedData(chunk);
-        if (cachedData != null && cachedData.isComplete()) {
-            return cachedData.getLivingEntities();
-        }
-
-        // No cache available, perform count and cache result
+    /** Number of TNT, pistons or observers if the chunk was counted recently, otherwise -1. */
+    public static int peekBlocks(Chunk chunk, BlockGroup group) {
         int count = 0;
-        for (Entity entity : chunk.getEntities()) {
-            if (entity instanceof LivingEntity) {
-                count++;
+        for (Material material : group.materials) {
+            int known = ChunkBlockCounter.peek(chunk, material);
+            if (known < 0) {
+                return -1;
             }
+            count += known;
         }
-
-        // Cache the result with minimal block data for living entity queries
-        Map<Material, Integer> emptyBlockCounts = new EnumMap<>(Material.class);
-        Map<String, Integer> customCounts = new ConcurrentHashMap<>();
-        ChunkDataCache.cacheData(chunk, count, emptyBlockCounts, customCounts, false);
-
         return count;
     }
 
-    /**
-     * Efficiently counts blocks that are Tile Entities of a specific material within a given chunk.
-     * This is the recommended method for counting blocks like Hoppers, Chests, Furnaces, etc.
-     * Uses cache when available for improved performance.
-     *
-     * @param chunk    The chunk to scan. Must not be null and should be loaded.
-     * @param material The material of the Tile Entity to count. Must not be null.
-     * @return The number of Tile Entities of the specified material. Returns 0 if chunk/material is null or chunk not loaded.
-     */
+    /** Adds the chunk's block entities to a count per group, indexed by ordinal. */
+    public static int[] countBlockEntityGroups(Chunk chunk) {
+        int[] counts = new int[BlockGroup.values().length];
+        for (BlockState state : ServerCompat.getTileEntities(chunk)) {
+            BlockGroup group = GROUPS.get(state.getType());
+            if (group != null) {
+                counts[group.ordinal()]++;
+            }
+        }
+        return counts;
+    }
+
     public static int countTileEntitiesInChunk(Chunk chunk, Material material) {
         if (chunk == null || !chunk.isLoaded() || material == null) {
             return 0;
         }
-
-        // Check cache first
-        ChunkDataCache.ChunkData cachedData = ChunkDataCache.getCachedData(chunk);
-        if (cachedData != null && cachedData.isComplete()) {
-            return cachedData.getBlockCount(material);
-        }
-
-        // No cache available, perform count
         int count = 0;
-        for (BlockState blockState : chunk.getTileEntities()) {
-            if (blockState.getType() == material) {
+        for (BlockState state : ServerCompat.getTileEntities(chunk)) {
+            if (state.getType() == material) {
                 count++;
             }
         }
         return count;
     }
 
-    /**
-     * Performs a complete chunk analysis and caches all results.
-     * This method scans for all relevant blocks and entities, storing the results in cache
-     * for future quick retrieval.
-     *
-     * @param chunk The chunk to analyze completely
-     * @return ChunkDataCache.ChunkData containing all analysis results
-     */
+    public static int countAllShulkerBoxesInChunk(Chunk chunk) {
+        return chunk == null || !chunk.isLoaded() ? 0 : countBlocks(chunk, BlockGroup.SHULKER_BOXES, null);
+    }
+
+    // ─── Full analysis ──────────────────────────────────────────────────
+
+    /** Counts mobs, block entities, TNT, pistons and observers. */
     public static ChunkDataCache.ChunkData performCompleteChunkAnalysis(Chunk chunk) {
+        return performCompleteChunkAnalysis(chunk, true);
+    }
+
+    /**
+     * Analyses a loaded chunk, reusing a recent result.
+     *
+     * @param countAllBlocks also count TNT, pistons and observers. A quick look at the
+     *                       chunk's block palette rules most chunks out; only those that
+     *                       do hold such blocks are read, at most once a minute. With
+     *                       false, numbers already known from placements are used.
+     * @return the result, or null when the chunk is not loaded
+     */
+    public static ChunkDataCache.ChunkData performCompleteChunkAnalysis(Chunk chunk, boolean countAllBlocks) {
         if (chunk == null || !chunk.isLoaded()) {
             return null;
         }
-
-        // Check if we already have complete cached data
-        ChunkDataCache.ChunkData cachedData = ChunkDataCache.getCachedData(chunk);
-        if (cachedData != null && cachedData.isComplete()) {
-            return cachedData;
+        ChunkDataCache.ChunkData cached = ChunkDataCache.getCachedData(chunk);
+        if (cached != null && (cached.isComplete() || !countAllBlocks)) {
+            return cached;
         }
 
-        // Perform complete analysis
-        int livingEntities = 0;
-        for (Entity entity : chunk.getEntities()) {
-            if (entity instanceof LivingEntity) {
-                livingEntities++;
+        Entity[] entities = getEntities(chunk);
+        int living = 0;
+        for (Entity entity : entities) {
+            if (isMob(entity)) {
+                living++;
             }
         }
 
-        // Count all tile entities by material
-        Map<Material, Integer> blockCounts = new EnumMap<>(Material.class);
-        Map<String, Integer> customCounts = new ConcurrentHashMap<>();
-
-        for (BlockState blockState : chunk.getTileEntities()) {
-            Material type = blockState.getType();
-            blockCounts.put(type, blockCounts.getOrDefault(type, 0) + 1);
-
-            // Special handling for shulker boxes (all colors)
-            if (Tag.SHULKER_BOXES.isTagged(type)) {
-                customCounts.put("all_shulker_boxes", customCounts.getOrDefault("all_shulker_boxes", 0) + 1);
-            }
+        Map<Material, Integer> blocks = new EnumMap<>(Material.class);
+        BlockState[] states = ServerCompat.getTileEntities(chunk);
+        for (BlockState state : states) {
+            blocks.merge(state.getType(), 1, Integer::sum);
         }
 
-        // Calculate combined counts for related materials
-        int allChests = blockCounts.getOrDefault(Material.CHEST, 0) + blockCounts.getOrDefault(Material.TRAPPED_CHEST, 0);
-        customCounts.put("all_chests", allChests);
-
-        int allFurnaces = blockCounts.getOrDefault(Material.FURNACE, 0) +
-                blockCounts.getOrDefault(Material.BLAST_FURNACE, 0) +
-                blockCounts.getOrDefault(Material.SMOKER, 0);
-        customCounts.put("all_furnaces", allFurnaces);
-
-        int allPistons = blockCounts.getOrDefault(Material.PISTON, 0) + blockCounts.getOrDefault(Material.STICKY_PISTON, 0);
-        customCounts.put("all_pistons", allPistons);
-
-        int allDroppersDispensers = blockCounts.getOrDefault(Material.DROPPER, 0) + blockCounts.getOrDefault(Material.DISPENSER, 0);
-        customCounts.put("all_droppers_dispensers", allDroppersDispensers);
-
-        // Cache the complete results
-        ChunkDataCache.cacheData(chunk, livingEntities, blockCounts, customCounts, true);
-
-        return ChunkDataCache.getCachedData(chunk);
+        boolean complete = countOtherBlocks(chunk, blocks, countAllBlocks);
+        ChunkDataCache.ChunkData data = new ChunkDataCache.ChunkData(living, entities.length, states.length,
+                blocks, combine(blocks), complete);
+        ChunkDataCache.cacheData(chunk, data);
+        return data;
     }
 
-    /**
-     * Counts all blocks of a specific material within a given chunk by iterating through all block locations.
-     * WARNING: This method is resource-intensive and can cause performance issues (lag spikes)
-     * if called frequently or on many chunks, as it iterates through every block in the chunk's vertical sections.
-     * Prefer {@link #countTileEntitiesInChunk(Chunk, Material)} for blocks that are Tile Entities.
-     * This method now uses cache when available.
-     *
-     * @param chunk    The chunk to scan. Must not be null and should be loaded.
-     * @param material The material of the block to count. Must not be null.
-     * @return The number of blocks of the specified material. Returns 0 if chunk/material is null or chunk not loaded.
-     */
-    public static int countAllBlocksOfTypeSlow(Chunk chunk, Material material) {
-        if (chunk == null || !chunk.isLoaded() || material == null) {
-            return 0;
+    /** Adds TNT, pistons and observers. Returns whether their numbers are known. */
+    private static boolean countOtherBlocks(Chunk chunk, Map<Material, Integer> blocks, boolean read) {
+        boolean known = ChunkBlockCounter.peek(chunk, Material.TNT) >= 0;
+        if (!known && !read) {
+            return false;
         }
-
-        // Check cache first
-        ChunkDataCache.ChunkData cachedData = ChunkDataCache.getCachedData(chunk);
-        if (cachedData != null && cachedData.isComplete()) {
-            return cachedData.getBlockCount(material);
+        if (!known && !mayContainOtherBlocks(chunk)) {
+            return true;
         }
-
-        // Log warning for slow operation
-        if (ConfigManager.isDebugEnabled() && LagXpert.getInstance() != null) {
-            LagXpert.getInstance().getLogger().warning("[ChunkUtils] Slow block counting used for " + material.name() + " in chunk " + chunk.getX() + "," + chunk.getZ());
-        }
-
-        int count = 0;
-        int minHeight = chunk.getWorld().getMinHeight();
-        int maxHeight = chunk.getWorld().getMaxHeight();
-
-        for (int x = 0; x < 16; x++) { // Iterate chunk X (0-15 relative to chunk corner)
-            for (int z = 0; z < 16; z++) { // Iterate chunk Z (0-15 relative to chunk corner)
-                for (int y = minHeight; y < maxHeight; y++) { // Iterate world Y height
-                    if (chunk.getBlock(x, y, z).getType() == material) {
-                        count++;
-                    }
+        for (BlockGroup group : BlockGroup.values()) {
+            if (group.isBlockEntity()) {
+                continue;
+            }
+            for (Material material : group.materials) {
+                int count = ChunkBlockCounter.count(chunk, material);
+                if (count > 0) {
+                    blocks.put(material, count);
                 }
             }
         }
-
-        return count;
+        return true;
     }
 
-    /**
-     * Counts all shulker boxes (any color) within the given chunk.
-     * Uses cache when available for improved performance.
-     *
-     * @param chunk The chunk to scan.
-     * @return The total number of shulker boxes in the chunk.
-     */
-    public static int countAllShulkerBoxesInChunk(Chunk chunk) {
-        if (chunk == null || !chunk.isLoaded()) {
-            return 0;
-        }
-
-        // Check cache first
-        ChunkDataCache.ChunkData cachedData = ChunkDataCache.getCachedData(chunk);
-        if (cachedData != null && cachedData.isComplete()) {
-            return cachedData.getCustomCount("all_shulker_boxes");
-        }
-
-        // No cache available, perform count
-        int count = 0;
-        for (BlockState blockState : chunk.getTileEntities()) {
-            if (Tag.SHULKER_BOXES.isTagged(blockState.getType())) {
-                count++;
+    private static Map<String, Integer> combine(Map<Material, Integer> blocks) {
+        Map<String, Integer> combined = new HashMap<>();
+        for (Map.Entry<Material, Integer> entry : blocks.entrySet()) {
+            BlockGroup group = GROUPS.get(entry.getKey());
+            String key = group == null ? null : combinedKey(group);
+            if (key != null) {
+                combined.merge(key, entry.getValue(), Integer::sum);
             }
         }
-        return count;
+        return combined;
     }
 
-    /**
-     * Invalidates cache for a chunk when its data changes.
-     * Should be called from listeners when blocks are placed/broken or entities spawn/die.
-     *
-     * @param chunk The chunk whose cache should be invalidated
-     */
+    private static String combinedKey(BlockGroup group) {
+        switch (group) {
+            case CHESTS: return "all_chests";
+            case SHULKER_BOXES: return "all_shulker_boxes";
+            case PISTONS: return "all_pistons";
+            case FURNACES:
+            case BLAST_FURNACES:
+            case SMOKERS: return "all_furnaces";
+            case DROPPERS:
+            case DISPENSERS: return "all_droppers_dispensers";
+            default: return null;
+        }
+    }
+
+    /** Checks only the list of block types each section uses, never the blocks themselves. */
+    private static boolean mayContainOtherBlocks(Chunk chunk) {
+        for (BlockData data : OtherBlockStates.ALL) {
+            if (chunk.contains(data)) {
+                return true;
+            }
+        }
+        return OtherBlockStates.ALL.isEmpty();
+    }
+
+    /** Every state of the counted blocks. Built on first use, when the server is ready for it. */
+    private static final class OtherBlockStates {
+        static final List<BlockData> ALL = create();
+
+        private static List<BlockData> create() {
+            List<BlockData> states = new ArrayList<>();
+            try {
+                for (String value : new String[]{"true", "false"}) {
+                    states.add(Bukkit.createBlockData("minecraft:tnt[unstable=" + value + "]"));
+                    for (String face : new String[]{"up", "down", "north", "south", "east", "west"}) {
+                        states.add(Bukkit.createBlockData(
+                                "minecraft:observer[facing=" + face + ",powered=" + value + "]"));
+                        states.add(Bukkit.createBlockData(
+                                "minecraft:piston[facing=" + face + ",extended=" + value + "]"));
+                        states.add(Bukkit.createBlockData(
+                                "minecraft:sticky_piston[facing=" + face + ",extended=" + value + "]"));
+                    }
+                }
+                return states;
+            } catch (IllegalArgumentException e) {
+                return Collections.emptyList(); // Unknown state: every chunk is read instead.
+            }
+        }
+    }
+
+    // ─── Cache ──────────────────────────────────────────────────────────
+
     public static void invalidateChunkCache(Chunk chunk) {
         ChunkDataCache.invalidateChunk(chunk);
     }
 
-    /**
-     * Gets cache statistics for monitoring purposes.
-     *
-     * @return Map containing cache performance statistics
-     */
     public static Map<String, Object> getCacheStatistics() {
         return ChunkDataCache.getCacheStats();
     }
 
-    /**
-     * Clears all cached chunk data.
-     * Useful during plugin reload or configuration changes.
-     */
     public static void clearAllCache() {
         ChunkDataCache.clearAll();
+        ChunkBlockCounter.clear();
+    }
+
+    private static Method findEntitiesLoaded() {
+        try {
+            return Chunk.class.getMethod("isEntitiesLoaded");
+        } catch (NoSuchMethodException e) {
+            return null;
+        }
     }
 }

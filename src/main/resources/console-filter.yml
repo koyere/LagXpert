@@ -1,22 +1,19 @@
-# Console Filter Configuration
-# Hide unwanted spam messages from your server console.
+# LagXpert - Console filter
+# -----------------------------------------------------------------------------
+# Hides repetitive lines from the server console. Hidden lines are still written to
+# logs/latest.log, and errors are never hidden.
+# Off by default, because lines you do not see cannot warn you.
+# -----------------------------------------------------------------------------
 
-enabled: true
+enabled: false
 
-# Filters
-# List of Regex patterns to hide.
-# Be careful! Hiding critical errors or important info can make debugging hard.
+# A line is hidden when it contains one of these patterns (regular expressions).
+# Use single quotes, and put \ before the characters . * + ? ( ) [ ] to match them as text.
 filters:
-  # Example: Hide "Moved too quickly" spam (common with Elytra/lag)
-  - ".*moved too quickly!.*"
-  
-  # Example: Hide "Unknown command" spam
-  - ".*Unknown command.*"
-  
-  # Example: Hide specific plugin spam
-  # - ".*\[SomeSpammyPlugin\].*"
+  - 'moved too quickly!'
+  # - 'Unknown command'
+  # - '\[SomeSpammyPlugin\]'
 
-# Forwarding
-# Forward filtered messages to admins via in-game chat instead of console?
+# Send hidden lines to players with the permission below, in chat.
 forward-to-admins: false
 forward-permission: "lagxpert.console.view-filtered"

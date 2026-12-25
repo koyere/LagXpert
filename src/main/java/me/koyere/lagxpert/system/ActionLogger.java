@@ -2,14 +2,16 @@ package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import me.koyere.lagxpert.config.YamlFiles;
 
 /**
  * Action Logger — audit trail for every corrective action LagXpert takes.
@@ -26,8 +28,8 @@ public class ActionLogger {
 
     private int maxEntries = 10000;
 
-    // Thread-safe circular buffer using LinkedList with external synchronization
-    private final LinkedList<ActionRecord> entries = new LinkedList<>();
+    // Guarded by bufferLock
+    private final ArrayDeque<ActionRecord> entries = new ArrayDeque<>();
     private final Object bufferLock = new Object();
 
     private final AtomicLong totalActionsLogged = new AtomicLong(0);
@@ -149,19 +151,12 @@ public class ActionLogger {
     public void initialize() {
         if (initialized.compareAndSet(false, true)) {
             loadConfig();
-            LagXpert.getInstance().getLogger().info(
-                    "[ActionLogger] Initialized with max " + maxEntries + " entries.");
         }
     }
 
-    private void loadConfig() {
-        java.io.File configFile = new java.io.File(
-                LagXpert.getInstance().getDataFolder(), "config.yml");
-        if (configFile.exists()) {
-            org.bukkit.configuration.file.FileConfiguration config =
-                    org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(configFile);
-            this.maxEntries = config.getInt("action-logger.max-entries", 10000);
-        }
+    /** Reads the buffer size from config.yml. */
+    public void loadConfig() {
+        this.maxEntries = Math.max(100, YamlFiles.load("config.yml").getInt("action-logger.max-entries", 10000));
     }
 
     public boolean isInitialized() {
@@ -214,7 +209,7 @@ public class ActionLogger {
      */
     public void logStateTransition(String oldState, String newState, String reason) {
         log(ActionType.STATE_TRANSITION, null, null,
-                oldState + " → " + newState + " (" + reason + ")", 0,
+                oldState + " -> " + newState + " (" + reason + ")", 0,
                 "system", true, 0);
     }
 
@@ -226,9 +221,10 @@ public class ActionLogger {
             int size = entries.size();
             if (size == 0) return Collections.emptyList();
 
-            int fromIndex = Math.max(0, size - count);
-            List<ActionRecord> slice = new ArrayList<>(entries.subList(fromIndex, size));
-            Collections.reverse(slice);
+            List<ActionRecord> slice = new ArrayList<>(Math.min(size, Math.max(0, count)));
+            for (Iterator<ActionRecord> it = entries.descendingIterator(); it.hasNext() && slice.size() < count; ) {
+                slice.add(it.next());
+            }
             return slice;
         }
     }
@@ -237,13 +233,9 @@ public class ActionLogger {
      * Returns the last N records as-is (oldest first), useful for exports.
      */
     public List<ActionRecord> getLastN(int count) {
-        synchronized (bufferLock) {
-            int size = entries.size();
-            if (size == 0) return Collections.emptyList();
-
-            int fromIndex = Math.max(0, size - count);
-            return new ArrayList<>(entries.subList(fromIndex, size));
-        }
+        List<ActionRecord> records = new ArrayList<>(getRecent(count));
+        Collections.reverse(records);
+        return records;
     }
 
     /**
@@ -317,14 +309,5 @@ public class ActionLogger {
         for (AtomicLong counter : typeCounters.values()) {
             counter.set(0);
         }
-        LagXpert.getInstance().getLogger().info("[ActionLogger] All records and counters reset.");
-    }
-
-    /**
-     * Shuts down the logger gracefully.
-     */
-    public void shutdown() {
-        LagXpert.getInstance().getLogger().info(
-                "[ActionLogger] Shutdown. Total actions logged: " + totalActionsLogged.get());
     }
 }

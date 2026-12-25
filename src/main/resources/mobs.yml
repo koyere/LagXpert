@@ -1,97 +1,150 @@
-# LagXpert v2.2 - Mob Management Configuration
+# LagXpert - Mobs
+# -----------------------------------------------------------------------------
+# How many mobs a chunk may hold, what happens to the ones above that number,
+# and when mobs far from players stop thinking.
+#
+# Requires 'modules.mobs: true' in config.yml.
+# Apply changes with /lagxpert reload.
+# -----------------------------------------------------------------------------
 
-# Maximum number of living entities (e.g., mobs, animals) allowed per chunk
-# If the number exceeds this value, spawning is blocked and players are notified (if enabled).
-# In v2.2, excess mobs are also automatically removed using smart management.
 limits:
+  # Mobs allowed per chunk. New spawns are cancelled once a chunk is full.
+  # Animals, villagers and hostile mobs count. Armor stands and players do not.
+  # Lower it if mobs cause your lag, raise it if players complain about farms.
+  # While the server is lagging, the real limit is temporarily lower.
+  # 0 = no limit.
   mobs-per-chunk: 40
 
-# NEW v2.2: Smart Mob Management System
-# Automatically removes excess mobs while protecting important entities
+  # Spawns the limit never cancels. They still count towards it.
+  # The list holds spawns a player or plugin asked for, and mobs that change into
+  # another mob: cancelling those would delete the mob.
+  # Names: CreatureSpawnEvent.SpawnReason in the Bukkit documentation.
+  # Not listed on purpose, so a full chunk stays full: NATURAL, SPAWNER, EGG and
+  # BREEDING. Add BREEDING to let players breed animals without limit.
+  exempt-spawn-reasons:
+    - CUSTOM
+    - COMMAND
+    - DEFAULT
+    - SPAWNER_EGG
+    - DISPENSE_EGG
+    - BUCKET
+    - BUILD_WITHER
+    - BUILD_IRONGOLEM
+    - BUILD_SNOWMAN
+    - BUILD_COPPERGOLEM
+    - REHYDRATION
+    - CURED
+    - INFECTION
+    - DROWNED
+    - FROZEN
+    - PIGLIN_ZOMBIFIED
+    - LIGHTNING
+    - SHEARED
+    - METAMORPHOSIS
+    - EXPLOSION
+    - SHOULDER_ENTITY
+    - BEEHIVE
+    - TRIAL_SPAWNER
+
+# Removes mobs from chunks that are already above the limit.
+#
+# Hostile mobs, bats, squid and wild fish go first, oldest first, without drops.
+# Bosses, villagers, golems, mobs being ridden, mobs that never despawn and mobs
+# that picked up an item are never removed, whatever you set here.
 smart-management:
-  # Enable automatic removal of excess mobs
+  # false = full chunks only stop new spawns, nothing is removed.
+  # 'modules.auto-mob-removal' in config.yml must be true as well.
   enabled: true
-  
-  # How often to scan chunks for excess mobs (in ticks, 20 ticks = 1 second)
+
+  # Time between two checks of all loaded chunks. 20 ticks = 1 second.
   scan-interval-ticks: 200
-  
-  # Maximum mobs to remove per tick per chunk (prevents lag spikes)
+
+  # Mobs removed per tick in one chunk, until it is back at its limit.
   max-mobs-per-tick-removal: 10
-  
-  # Cooldown between processing the same chunk (in seconds)
+
+  # After a chunk was handled, leave it alone for this many seconds.
   chunk-processing-cooldown-seconds: 30
-  
-  # Entity protection settings - these entities will NEVER be removed
+
+  # Farm animals are not removed by default, because players raised them.
+  # true = cows, sheep, horses, fish from buckets and so on may be removed too,
+  # but only after every hostile mob in the chunk is gone.
+  remove-farm-animals: false
+
+  # What is never removed.
   protection:
-    # Protect entities with custom names (player-named pets, etc.)
+    # Mobs with a name tag or custom name.
     named-mobs: true
-    
-    # Protect tamed animals (dogs, cats, horses, parrots, etc.)
+
+    # Tamed wolves, cats, horses, parrots...
     tamed-animals: true
-    
-    # Protect entities on a leash
+
+    # Mobs on a lead.
     leashed-entities: true
-    
-    # Protect mobs with equipment (armor, tools, etc.)
+
+    # Mobs wearing or holding something valuable. The gear a mob normally spawns
+    # with, such as a skeleton's bow, does not count.
     equipped-mobs: true
-    
-    # Protect entities created by other plugins (with metadata)
+
+    # Mobs on which another plugin or a data pack stored data or a tag.
+    # Set to false if one of your plugins marks every mob and nothing gets removed.
+    # NPCs, statues without AI and invulnerable mobs stay protected either way.
     plugin-entities: true
-    
-    # Protect villagers that have active trades
-    villagers-with-trades: true
-  
-  # Specific entity types that are always protected (in addition to the above rules)
+
+  # Mob types that are never removed, in addition to the rules above.
+  # Example: ENDERMAN
   protected-types:
     - "WITHER"
     - "ENDER_DRAGON"
+    - "ELDER_GUARDIAN"
+    - "WARDEN"
     - "VILLAGER"
+    - "WANDERING_TRADER"
     - "IRON_GOLEM"
     - "SNOW_GOLEM"
     - "SHULKER"
-  
-  # Notification settings when mobs are removed
-  notifications:
-    # Enable notifications to players in the chunk
-    enabled: true
-    
-    # Message sent to players (placeholders: {removed}, {original}, {remaining}, {limit})
-    message: "&e[LagXpert] &7Removed &c{removed} &7excess mobs from this chunk. &8({original} → {remaining}, limit: {limit})"
-    
-    # Permission required to receive notifications
-    permission: "lagxpert.notifications.mob-removal"
-  
-  # Worlds where smart mob management is enabled
-  enabled-worlds:
-    - "all"  # Use "all" for all worlds, or list specific world names
-    # - "world"
-    # - "world_nether"
-    # - "world_the_end"
 
-# NEW v2.6: Mob AI Optimizer
-# Reduces server strain by disabling AI on specific mobs or in specific conditions
+  # Message for players standing in a chunk where mobs were removed.
+  notifications:
+    enabled: true
+
+    # Placeholders: {removed} {original} {remaining} {limit}
+    message: "&e[LagXpert] &7Removed &c{removed} &7excess mobs from this chunk. &8({original} → {remaining}, limit: {limit})"
+
+    # Only players with this permission see it. Empty ("") = everyone.
+    permission: "lagxpert.notifications.mob-removal"
+
+  # Worlds where excess mobs are removed. "all" = every world.
+  # The spawn limit above applies in all worlds.
+  enabled-worlds:
+    - "all"
+
+# Stops mobs from thinking: no path finding, no targets, no wandering.
+# They still fall, float, are pushed by water and can be hit, so farms keep working.
+# They go back to normal when the reason is gone and when the plugin stops.
+# NPCs and mobs of other plugins are left alone.
 ai-optimizer:
   enabled: true
-  
-  # Entities in this list will have their AI disabled immediately upon spawn
-  # Useful for farm animals or visual-only mobs
-  disable-ai-types:
-    - "SQUID"
-    - "BAT"
-    - "COD"
-    - "SALMON"
-    - "TROPICAL_FISH"
-    
-  # Mobs in these worlds will have AI disabled (use carefully)
+
+  # Mob types that never think, anywhere. Example: BAT
+  # Leave it empty unless you know nobody needs that mob to behave normally.
+  disable-ai-types: []
+
+  # Worlds where no mob thinks. Useful for lobbies.
   disable-ai-worlds: []
-  
-  # If true, entities far from players (e.g., > 64 blocks) will have AI simplified/disabled
-  # This is a dynamic check during chunk scans
+
+  # Mobs far from every player stop thinking.
   distance-optimization:
     enabled: true
-    distance-threshold: 64
-    
-  # Prevent mobs from looking for paths (heavy operation) if they are enclosed
-  # Requires more processing to detect, but saves pathfinding performance
-  check-enclosed: false
 
+    # false = only while the server is lagging (state WARNING or worse).
+    # true = always. Try it if mobs are a constant load, but hostile mobs beyond
+    # the distance will not walk to players or into farms.
+    always-active: false
+
+    # Blocks from the nearest player within which mobs behave normally.
+    # While the server is lagging, 'ai-distance-threshold' in
+    # emergency-controller.yml applies instead if it is lower.
+    distance-threshold: 64
+
+    # Time between two checks. 20 ticks = 1 second.
+    check-interval-ticks: 100

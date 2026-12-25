@@ -1,91 +1,81 @@
-# Optimization Profiles
-# Pre-configured optimization presets for different server scenarios.
+# LagXpert - Profiles
+# -----------------------------------------------------------------------------
+# Ready-made settings for several files at once.
 #
-#   /lagxpert profile list       — show available profiles and which is active
-#   /lagxpert profile <name>     — apply a profile
-#   /lagxpert profile revert     — restore the configuration from before the
-#                                  first profile was applied
+#   /lagxpert profile                    list, and which one is active
+#   /lagxpert profile aggressive         use it until you change it
+#   /lagxpert profile performance 60     use it for 60 minutes, then undo
+#   /lagxpert profile revert             back to your own settings
 #
-# HOW THIS WORKS
-# Applying a profile writes the values below into the real config files
-# (mobs.yml, storage.yml, chunks.yml, ...), saves them to disk, and reloads
-# every subsystem. The change is therefore permanent until you revert it or
-# the auto-revert timer fires.
+# A profile writes its values into the normal files and remembers yours, also
+# across restarts. Settings that you edit by hand afterwards are not touched by
+# "revert".
 #
-# Before the first write, the values being replaced are snapshotted in memory.
-# 'revert' restores that exact snapshot, so you get your own configuration back
-# rather than some assumed default. Applying a second profile on top of a first
-# keeps the original snapshot, so revert always returns all the way to where
-# you started.
+# You can change these profiles or add your own. Available settings:
 #
-# Any key you add that is not in the recognised list below is reported in the
-# console and ignored rather than silently dropped. The recognised keys are:
-#
-#   limits.mobs-per-chunk              limits.shulker_boxes-per-chunk
-#   limits.hoppers-per-chunk           limits.tnt-per-chunk
-#   limits.chests-per-chunk            limits.pistons-per-chunk
-#   limits.furnaces-per-chunk          limits.observers-per-chunk
-#   limits.barrels-per-chunk
-#   limits.droppers-per-chunk          item-cleaner.interval-ticks
-#   limits.dispensers-per-chunk
-#                                      chunks.unload-inactivity-minutes
-#   mobs.ai-optimizer-enabled          chunks.preload-radius
-#   mobs.ai-distance-threshold
-#                                      redstone.active-ticks
-#   adaptive-thresholds.enabled        redstone.clock-max-duration-ms
-#                                      redstone.clock-grace-period-ms
-#   entity-cleanup.max-entities-per-chunk
+#   limits:           mobs-, hoppers-, chests-, furnaces-, blast_furnaces-, smokers-,
+#                     barrels-, droppers-, dispensers-, shulker_boxes-, tnt-, pistons-
+#                     and observers-per-chunk (0 = no limit)
+#   item-cleaner:     interval-ticks (1200 = one minute)
+#   entity-cleanup:   max-entities-per-chunk (0 = no limit)
+#   chunks:           unload-inactivity-minutes, preload-enabled, preload-radius
+#   mobs:             ai-optimizer-enabled, ai-distance-threshold (blocks)
+#   adaptive-thresholds:   enabled
+# -----------------------------------------------------------------------------
 
 profiles:
-  # Good for small servers (< 20 players) — minimal restrictions
   relaxed:
-    description: "Relaxed limits for small servers"
+    description: "Few restrictions. For friends or strong hardware"
     limits:
-      mobs-per-chunk: 50
-      hoppers-per-chunk: 12
-      chests-per-chunk: 30
+      mobs-per-chunk: 60
+      hoppers-per-chunk: 96
+      chests-per-chunk: 256
+      pistons-per-chunk: 192
+      observers-per-chunk: 192
+      tnt-per-chunk: 128
     item-cleaner:
-      interval-ticks: 18000    # 15 minutes
+      interval-ticks: 18000
     chunks:
       unload-inactivity-minutes: 30
-      preload-radius: 5
     mobs:
-      ai-optimizer-enabled: true
-      ai-distance-threshold: 64
+      ai-optimizer-enabled: false
     entity-cleanup:
       max-entities-per-chunk: 300
 
-  # Default balanced profile — good for most servers
   balanced:
-    description: "Balanced optimization for medium servers"
+    description: "The default limits. For most servers"
     limits:
       mobs-per-chunk: 40
-      hoppers-per-chunk: 8
-      chests-per-chunk: 20
+      hoppers-per-chunk: 48
+      chests-per-chunk: 128
+      pistons-per-chunk: 96
+      observers-per-chunk: 96
+      tnt-per-chunk: 64
     item-cleaner:
-      interval-ticks: 6000     # 5 minutes
+      interval-ticks: 6000
     chunks:
       unload-inactivity-minutes: 15
-      preload-radius: 4
     mobs:
       ai-optimizer-enabled: true
       ai-distance-threshold: 64
+    adaptive-thresholds:
+      enabled: true
     entity-cleanup:
       max-entities-per-chunk: 200
 
-  # For large servers (> 50 players) or low-end hardware
   aggressive:
-    description: "Aggressive optimization for large servers or weak hardware"
+    description: "For many players or weak hardware. Big farms no longer fit"
     limits:
       mobs-per-chunk: 25
-      hoppers-per-chunk: 5
-      chests-per-chunk: 12
-      tnt-per-chunk: 3
+      hoppers-per-chunk: 24
+      chests-per-chunk: 64
+      pistons-per-chunk: 48
+      observers-per-chunk: 48
+      tnt-per-chunk: 32
     item-cleaner:
-      interval-ticks: 3000     # 2.5 minutes
+      interval-ticks: 3600
     chunks:
       unload-inactivity-minutes: 5
-      preload-radius: 2
     mobs:
       ai-optimizer-enabled: true
       ai-distance-threshold: 48
@@ -94,39 +84,29 @@ profiles:
     entity-cleanup:
       max-entities-per-chunk: 120
 
-  # Maximum optimization — may impact gameplay, use for events or crisis
   performance:
-    description: "Maximum performance - use during events or heavy load"
+    description: "Everything for TPS. Players notice it; for events and emergencies"
     limits:
       mobs-per-chunk: 15
-      hoppers-per-chunk: 3
-      chests-per-chunk: 8
-      tnt-per-chunk: 0
+      hoppers-per-chunk: 12
+      chests-per-chunk: 32
+      pistons-per-chunk: 24
+      observers-per-chunk: 24
+      tnt-per-chunk: 8
     item-cleaner:
-      interval-ticks: 1200     # 1 minute
+      interval-ticks: 2400
     chunks:
       unload-inactivity-minutes: 2
-      preload-radius: 0        # disabled
+      preload-enabled: false
     mobs:
       ai-optimizer-enabled: true
       ai-distance-threshold: 32
     adaptive-thresholds:
       enabled: true
-    redstone:
-      active-ticks: 40             # cut wires after 2s instead of 5s
-      clock-max-duration-ms: 2000  # shut clocks down after 2s
-      clock-grace-period-ms: 3000  # shorter warning before cutting
     entity-cleanup:
       max-entities-per-chunk: 80
 
-# Safety settings
 safety:
-  # Restore the pre-profile configuration automatically after this many minutes.
-  # This is a guard against applying an aggressive profile during an incident and
-  # then forgetting about it. Re-applying a profile restarts the timer.
-  # Set to 0 to disable auto-revert and keep a profile until you revert manually.
-  auto-revert-minutes: 10
-
-  # Permission required to list, apply and revert profiles.
-  # Holders of 'lagxpert.admin' always qualify.
-  permission: "lagxpert.admin.profile"
+  # Undo a profile after this many minutes when no time is given in the command.
+  # 0 = it stays until you change it.
+  auto-revert-minutes: 0

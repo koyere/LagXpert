@@ -1,790 +1,538 @@
 package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
-import me.koyere.lagxpert.cache.ChunkDataCache;
 import me.koyere.lagxpert.monitoring.TPSMonitor;
-import me.koyere.lagxpert.utils.ChunkUtils;
+import me.koyere.lagxpert.system.ChunkInspector.ChunkContents;
+import me.koyere.lagxpert.system.ChunkInspector.Metric;
+import me.koyere.lagxpert.utils.ChunkBlockCounter;
 import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.RegionizedSweeper;
 import me.koyere.lagxpert.utils.SchedulerWrapper;
 import org.bukkit.Bukkit;
-import org.bukkit.Chunk;
+import org.bukkit.ChunkSnapshot;
 import org.bukkit.Material;
 import org.bukkit.World;
-import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 /**
- * Answers the question every admin actually asks: <em>why is my server lagging,
- * and where?</em>
+ * Finds out what is slowing the server down and what the owner can do about it.
  *
- * The plugin already measured plenty of things before this class existed, but all
- * of it was either server-wide (TPS, memory) or single-chunk on demand
- * (/chunkstatus). Nothing ranked chunks against each other, so there was no way
- * to find the one hopper farm dragging everything down.
- *
- * This engine scans loaded chunks, scores each one against the limits that
- * actually apply to it, and produces a ranked report. Design constraints:
- *
- * <ul>
- *   <li><b>Scoring is relative to limits, not to raw counts.</b> A chunk with 40
- *       mobs where the limit is 200 is fine; a chunk with 12 hoppers where the
- *       limit is 8 is a problem. Ranking by raw count would surface the wrong
- *       chunks, so every metric contributes its percentage of the applicable
- *       limit.</li>
- *   <li><b>Limits come from the adaptive engine.</b> The report therefore reflects
- *       what is being enforced right now, matching what players experience.</li>
- *   <li><b>Intervention history is a first-class signal.</b> A chunk the plugin
- *       has had to clean up twenty times is more interesting than one that is
- *       merely full, so {@link ActionLogger} history is folded into the score.</li>
- *   <li><b>Counting happens off the main thread.</b> Scanning thousands of chunks
- *       synchronously would itself cause the lag being diagnosed. Chunk snapshots
- *       are gathered on the owning thread, then scored asynchronously.</li>
- * </ul>
- *
- * Results are cached briefly so that a command and a GUI opened seconds apart
- * share one scan instead of triggering two.
+ * Entities and block entities of all loaded chunks are counted on the threads that
+ * own them, spread over several ticks. Pistons, observers and TNT need the blocks of
+ * a chunk, so they are only counted in the busiest ones, from snapshots and off the
+ * main thread. The counts and the live measurements are then turned into findings.
  */
-public class LagDiagnosticsEngine {
+public final class LagDiagnosticsEngine {
+
+    /** A report is reused for this long unless a new scan is requested. */
+    private static final long REPORT_LIFETIME_MS = 30_000L;
+    /** After this time a scan that never answered is given up, so a new one can start. */
+    private static final long SCAN_TIMEOUT_MS = 120_000L;
+    private static final int BLOCK_SCAN_CHUNKS = 40;
+    private static final int KEPT_CHUNKS = 200;
+    private static final double INTERESTING_LOAD = 0.75;
 
     private static LagDiagnosticsEngine instance;
 
-    /** How long a completed report stays servable before a rescan is required. */
-    private static final long REPORT_TTL_MS = 30_000L;
+    private volatile DiagnosticsReport lastReport;
+    private final List<Consumer<DiagnosticsReport>> waiting = new ArrayList<>();
+    private Scan running;
 
-    /** Guards against two overlapping scans. */
-    private final AtomicBoolean scanInProgress = new AtomicBoolean(false);
+    public enum Severity { INFO, WARNING, CRITICAL }
 
-    private volatile DiagnosticsReport cachedReport = null;
+    /** One conclusion: what it is, what it means, where, and what to do. */
+    public static final class Finding {
+        private final String id;
+        private final Severity severity;
+        private final Map<String, Object> values;
+        private final List<ChunkContents> places;
+
+        private Finding(String id, Severity severity, Map<String, Object> values, List<ChunkContents> places) {
+            this.id = id;
+            this.severity = severity;
+            this.values = values;
+            this.places = places;
+        }
+
+        public String getId() { return id; }
+        public Severity getSeverity() { return severity; }
+        public String getTitle() { return MessageManager.getFormatted("diagnose." + id + ".title", values); }
+        public String getMeaning() { return MessageManager.getFormatted("diagnose." + id + ".meaning", values); }
+
+        /** What to do, best option first. Commands are written as [/command]. */
+        public List<String> getAdvice() {
+            return MessageManager.getListOrDefault("diagnose." + id + ".advice", null, values);
+        }
+
+        /** The chunks this is about, worst first. May be empty. */
+        public List<ChunkContents> getPlaces() { return places; }
+    }
+
+    public static final class DiagnosticsReport {
+        private final long createdAt = System.currentTimeMillis();
+        private final ServerHealth health;
+        private final long durationMs;
+        private final int chunks;
+        private final int players;
+        private final int entities;
+        private final int mobs;
+        private final int items;
+        private final Map<String, int[]> worlds;
+        private final List<ChunkContents> hotspots;
+        private final List<Finding> findings;
+
+        private DiagnosticsReport(Scan scan, ServerHealth health, List<ChunkContents> hotspots,
+                                  List<Finding> findings) {
+            this.health = health;
+            this.durationMs = createdAt - scan.startedAt;
+            this.chunks = scan.chunks.get();
+            this.players = Bukkit.getOnlinePlayers().size();
+            this.entities = scan.entities.get();
+            this.mobs = scan.mobs.get();
+            this.items = scan.items.get();
+            this.worlds = new TreeMap<>(scan.worldTotals);
+            this.hotspots = Collections.unmodifiableList(hotspots);
+            this.findings = Collections.unmodifiableList(findings);
+        }
+
+        public ServerHealth getHealth() { return health; }
+        public long getAgeSeconds() { return (System.currentTimeMillis() - createdAt) / 1000; }
+        public long getDurationMs() { return durationMs; }
+        public int getChunks() { return chunks; }
+        public int getPlayers() { return players; }
+        public int getEntities() { return entities; }
+        public int getMobs() { return mobs; }
+        public int getItems() { return items; }
+
+        /** World name to {chunks, entities}. */
+        public Map<String, int[]> getWorlds() { return worlds; }
+
+        /** The busiest chunks, worst first. */
+        public List<ChunkContents> getHotspots() { return hotspots; }
+
+        /** Most important first. */
+        public List<Finding> getFindings() { return findings; }
+    }
+
+    private static final class Scan {
+        final long startedAt = System.currentTimeMillis();
+        final AtomicInteger chunks = new AtomicInteger();
+        final AtomicInteger entities = new AtomicInteger();
+        final AtomicInteger mobs = new AtomicInteger();
+        final AtomicInteger items = new AtomicInteger();
+        final AtomicInteger villagers = new AtomicInteger();
+        final AtomicInteger hoppers = new AtomicInteger();
+        final Map<String, int[]> worldTotals = new ConcurrentHashMap<>();
+        final Queue<ChunkContents> busy = new ConcurrentLinkedQueue<>();
+    }
 
     private LagDiagnosticsEngine() {
     }
 
-    public static LagDiagnosticsEngine getInstance() {
+    public static synchronized LagDiagnosticsEngine getInstance() {
         if (instance == null) {
             instance = new LagDiagnosticsEngine();
         }
         return instance;
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    //  Data model
-    // ─────────────────────────────────────────────────────────────────────
-
-    /**
-     * One measured contributor within a chunk, e.g. "hoppers: 12 of 8".
-     */
-    public static class MetricFinding {
-        private final String metric;
-        private final int count;
-        private final int limit;
-
-        public MetricFinding(String metric, int count, int limit) {
-            this.metric = metric;
-            this.count = count;
-            this.limit = limit;
-        }
-
-        public String getMetric() { return metric; }
-        public int getCount() { return count; }
-        public int getLimit() { return limit; }
-
-        /** Usage as a fraction of the applicable limit; may exceed 1.0. */
-        public double getRatio() {
-            return limit <= 0 ? 0.0 : (double) count / (double) limit;
-        }
-
-        public int getPercentOfLimit() {
-            return (int) Math.round(getRatio() * 100.0);
-        }
-
-        public boolean isOverLimit() {
-            return limit > 0 && count > limit;
-        }
-    }
-
-    /**
-     * A single chunk's diagnostic result.
-     */
-    public static class ChunkDiagnostic {
-        private final String worldName;
-        private final int chunkX;
-        private final int chunkZ;
-        private final int totalEntities;
-        private final int livingEntities;
-        private final int tileEntities;
-        private final List<MetricFinding> findings;
-        private final int interventionCount;
-        private final double score;
-        private final boolean playerNearby;
-
-        ChunkDiagnostic(String worldName, int chunkX, int chunkZ,
-                        int totalEntities, int livingEntities, int tileEntities,
-                        List<MetricFinding> findings, int interventionCount,
-                        double score, boolean playerNearby) {
-            this.worldName = worldName;
-            this.chunkX = chunkX;
-            this.chunkZ = chunkZ;
-            this.totalEntities = totalEntities;
-            this.livingEntities = livingEntities;
-            this.tileEntities = tileEntities;
-            this.findings = findings;
-            this.interventionCount = interventionCount;
-            this.score = score;
-            this.playerNearby = playerNearby;
-        }
-
-        public String getWorldName() { return worldName; }
-        public int getChunkX() { return chunkX; }
-        public int getChunkZ() { return chunkZ; }
-        public int getTotalEntities() { return totalEntities; }
-        public int getLivingEntities() { return livingEntities; }
-        public int getTileEntities() { return tileEntities; }
-        public int getInterventionCount() { return interventionCount; }
-        public double getScore() { return score; }
-        public boolean isPlayerNearby() { return playerNearby; }
-
-        public List<MetricFinding> getFindings() {
-            return Collections.unmodifiableList(findings);
-        }
-
-        public String getChunkKey() {
-            return worldName + "_" + chunkX + "_" + chunkZ;
-        }
-
-        /** Block coordinate at the centre of this chunk, for teleporting. */
-        public int getCenterBlockX() { return (chunkX << 4) + 8; }
-        public int getCenterBlockZ() { return (chunkZ << 4) + 8; }
-
-        /** Findings that exceed their limit, worst first. */
-        public List<MetricFinding> getViolations() {
-            List<MetricFinding> violations = new ArrayList<>();
-            for (MetricFinding finding : findings) {
-                if (finding.isOverLimit()) {
-                    violations.add(finding);
-                }
-            }
-            violations.sort(Comparator.comparingDouble(MetricFinding::getRatio).reversed());
-            return violations;
-        }
-
-        /**
-         * The single biggest contributor to this chunk's score, used as the
-         * one-line explanation of why the chunk was flagged.
-         */
-        public MetricFinding getPrimaryCause() {
-            MetricFinding worst = null;
-            for (MetricFinding finding : findings) {
-                if (worst == null || finding.getRatio() > worst.getRatio()) {
-                    worst = finding;
-                }
-            }
-            return worst;
-        }
-
-        /** Coarse banding used for colour coding in output. */
-        public Severity getSeverity() {
-            if (score >= 200) return Severity.CRITICAL;
-            if (score >= 120) return Severity.HIGH;
-            if (score >= 80) return Severity.MODERATE;
-            return Severity.LOW;
-        }
-    }
-
-    public enum Severity {
-        LOW,
-        MODERATE,
-        HIGH,
-        CRITICAL
-    }
-
-    /**
-     * A complete diagnostics report: server-wide context plus ranked chunks.
-     */
-    public static class DiagnosticsReport {
-        private final long generatedAt;
-        private final long scanDurationMs;
-        private final int chunksScanned;
-        private final int worldsScanned;
-        private final double tps;
-        private final double memoryPercent;
-        private final long usedMemoryMb;
-        private final long maxMemoryMb;
-        private final String serverState;
-        private final List<ChunkDiagnostic> rankedChunks;
-        private final Map<String, Integer> entitiesByWorld;
-        private final Map<String, Integer> chunksByWorld;
-        private final Map<String, Integer> interventionsByType;
-        private final List<TPSMonitor.LagSpike> recentSpikes;
-        private final int totalEntities;
-        private final List<String> observations;
-
-        DiagnosticsReport(long generatedAt, long scanDurationMs, int chunksScanned, int worldsScanned,
-                          double tps, double memoryPercent, long usedMemoryMb, long maxMemoryMb,
-                          String serverState, List<ChunkDiagnostic> rankedChunks,
-                          Map<String, Integer> entitiesByWorld, Map<String, Integer> chunksByWorld,
-                          Map<String, Integer> interventionsByType,
-                          List<TPSMonitor.LagSpike> recentSpikes, int totalEntities,
-                          List<String> observations) {
-            this.generatedAt = generatedAt;
-            this.scanDurationMs = scanDurationMs;
-            this.chunksScanned = chunksScanned;
-            this.worldsScanned = worldsScanned;
-            this.tps = tps;
-            this.memoryPercent = memoryPercent;
-            this.usedMemoryMb = usedMemoryMb;
-            this.maxMemoryMb = maxMemoryMb;
-            this.serverState = serverState;
-            this.rankedChunks = rankedChunks;
-            this.entitiesByWorld = entitiesByWorld;
-            this.chunksByWorld = chunksByWorld;
-            this.interventionsByType = interventionsByType;
-            this.recentSpikes = recentSpikes;
-            this.totalEntities = totalEntities;
-            this.observations = observations;
-        }
-
-        public long getGeneratedAt() { return generatedAt; }
-        public long getScanDurationMs() { return scanDurationMs; }
-        public int getChunksScanned() { return chunksScanned; }
-        public int getWorldsScanned() { return worldsScanned; }
-        public double getTps() { return tps; }
-        public double getMemoryPercent() { return memoryPercent; }
-        public long getUsedMemoryMb() { return usedMemoryMb; }
-        public long getMaxMemoryMb() { return maxMemoryMb; }
-        public String getServerState() { return serverState; }
-        public int getTotalEntities() { return totalEntities; }
-
-        public List<ChunkDiagnostic> getRankedChunks() {
-            return Collections.unmodifiableList(rankedChunks);
-        }
-
-        public Map<String, Integer> getEntitiesByWorld() { return entitiesByWorld; }
-        public Map<String, Integer> getChunksByWorld() { return chunksByWorld; }
-        public Map<String, Integer> getInterventionsByType() { return interventionsByType; }
-        public List<TPSMonitor.LagSpike> getRecentSpikes() { return recentSpikes; }
-
-        /**
-         * Plain-language conclusions derived from the numbers, so the operator is
-         * not left to interpret raw statistics themselves.
-         */
-        public List<String> getObservations() {
-            return Collections.unmodifiableList(observations);
-        }
-
-        /** Top N chunks by score. */
-        public List<ChunkDiagnostic> getTopChunks(int limit) {
-            return rankedChunks.subList(0, Math.min(limit, rankedChunks.size()));
-        }
-
-        public boolean isStale() {
-            return System.currentTimeMillis() - generatedAt > REPORT_TTL_MS;
-        }
-
-        public long getAgeMs() {
-            return System.currentTimeMillis() - generatedAt;
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    //  Scanning
-    // ─────────────────────────────────────────────────────────────────────
-
-    /** Immutable per-chunk snapshot captured on the owning thread. */
-    private static class ChunkSnapshot {
-        final String worldName;
-        final int chunkX;
-        final int chunkZ;
-        final int totalEntities;
-        final int livingEntities;
-        final int tileEntities;
-        final Map<String, Integer> counts = new LinkedHashMap<>();
-        final Map<String, Integer> limits = new LinkedHashMap<>();
-        final boolean playerNearby;
-
-        ChunkSnapshot(String worldName, int chunkX, int chunkZ, int totalEntities,
-                      int livingEntities, int tileEntities, boolean playerNearby) {
-            this.worldName = worldName;
-            this.chunkX = chunkX;
-            this.chunkZ = chunkZ;
-            this.totalEntities = totalEntities;
-            this.livingEntities = livingEntities;
-            this.tileEntities = tileEntities;
-            this.playerNearby = playerNearby;
-        }
-    }
-
-    public boolean isScanInProgress() {
-        return scanInProgress.get();
-    }
-
-    /**
-     * Returns the cached report if one exists and is still fresh, else null.
-     */
-    public DiagnosticsReport getCachedReport() {
-        DiagnosticsReport report = cachedReport;
-        return (report != null && !report.isStale()) ? report : null;
-    }
-
-    /**
-     * Returns the last report regardless of age, or null if none was ever built.
-     */
+    /** The last report, however old, or null. */
     public DiagnosticsReport getLastReport() {
-        return cachedReport;
+        return lastReport;
+    }
+
+    public void invalidateCache() {
+        lastReport = null;
     }
 
     /**
-     * Produces a diagnostics report, reusing a fresh cached one when available.
-     *
-     * The callback is always invoked on the main thread so it is safe to send
-     * messages or open inventories from it.
-     *
-     * @param forceRescan ignore the cache and scan again
-     * @param callback    receives the report, or null if a scan was already running
+     * Delivers a report on the global thread. A recent one is reused unless force is
+     * set, and requests made during a scan share its result.
      */
-    public void requestReport(boolean forceRescan, Consumer<DiagnosticsReport> callback) {
-        if (!forceRescan) {
-            DiagnosticsReport cached = getCachedReport();
-            if (cached != null) {
-                SchedulerWrapper.runTask(() -> callback.accept(cached));
-                return;
-            }
-        }
-
-        // Reject rather than queue: a second concurrent full scan would add load
-        // to a server that is, by definition, already suspected of struggling.
-        if (!scanInProgress.compareAndSet(false, true)) {
-            SchedulerWrapper.runTask(() -> callback.accept(null));
+    public void requestReport(boolean force, Consumer<DiagnosticsReport> callback) {
+        DiagnosticsReport recent = lastReport;
+        if (!force && recent != null && recent.getAgeSeconds() * 1000 < REPORT_LIFETIME_MS) {
+            SchedulerWrapper.runTask(() -> callback.accept(recent));
             return;
         }
-
-        final long startedAt = System.currentTimeMillis();
-
-        // Phase 1: gather snapshots. Reading entities and tile entities must happen
-        // on the thread that owns the chunk.
-        SchedulerWrapper.runTask(() -> {
-            List<ChunkSnapshot> snapshots = new ArrayList<>();
-            Map<String, Integer> entitiesByWorld = new LinkedHashMap<>();
-            Map<String, Integer> chunksByWorld = new LinkedHashMap<>();
-            int totalEntities = 0;
-            int worldsScanned = 0;
-
-            try {
-                int maxChunks = ConfigManager.isDebugEnabled() ? 20000 : 8000;
-
-                for (World world : Bukkit.getWorlds()) {
-                    worldsScanned++;
-                    Chunk[] loaded;
-                    try {
-                        loaded = world.getLoadedChunks();
-                    } catch (Exception e) {
-                        continue;
-                    }
-
-                    chunksByWorld.put(world.getName(), loaded.length);
-                    int worldEntities = 0;
-                    List<Player> playersInWorld = world.getPlayers();
-
-                    for (Chunk chunk : loaded) {
-                        if (snapshots.size() >= maxChunks) {
-                            break;
-                        }
-                        try {
-                            ChunkSnapshot snapshot = captureChunk(chunk, playersInWorld);
-                            if (snapshot != null) {
-                                snapshots.add(snapshot);
-                                worldEntities += snapshot.totalEntities;
-                            }
-                        } catch (Exception e) {
-                            // A single unreadable chunk must not abort the scan.
-                        }
-                    }
-
-                    entitiesByWorld.put(world.getName(), worldEntities);
-                    totalEntities += worldEntities;
-                }
-            } catch (Exception e) {
-                LagXpert.getInstance().getLogger().warning(
-                        "[LagDiagnosticsEngine] Snapshot phase failed: " + e.getMessage());
+        Scan scan;
+        synchronized (this) {
+            waiting.add(callback);
+            if (running != null && System.currentTimeMillis() - running.startedAt < SCAN_TIMEOUT_MS) {
+                return;
             }
-
-            final List<ChunkSnapshot> finalSnapshots = snapshots;
-            final int finalTotalEntities = totalEntities;
-            final int finalWorldsScanned = worldsScanned;
-
-            // Phase 2: score and rank asynchronously. This is pure arithmetic over
-            // the snapshots and touches no Bukkit state.
-            SchedulerWrapper.runTaskAsynchronously(() -> {
-                DiagnosticsReport report = null;
-                try {
-                    report = buildReport(finalSnapshots, entitiesByWorld, chunksByWorld,
-                            finalTotalEntities, finalWorldsScanned, startedAt);
-                    cachedReport = report;
-                } catch (Exception e) {
-                    LagXpert.getInstance().getLogger().warning(
-                            "[LagDiagnosticsEngine] Scoring phase failed: " + e.getMessage());
-                } finally {
-                    scanInProgress.set(false);
-                }
-
-                final DiagnosticsReport finalReport = report;
-                SchedulerWrapper.runTask(() -> callback.accept(finalReport));
-            });
-        });
+            scan = new Scan();
+            running = scan;
+        }
+        SchedulerWrapper.runTask(() -> start(scan));
     }
 
-    /**
-     * Captures the counts for one chunk, reusing the shared analysis cache so a
-     * diagnostics scan does not duplicate work the scan task already did.
-     */
-    private ChunkSnapshot captureChunk(Chunk chunk, List<Player> playersInWorld) {
-        if (!chunk.isLoaded()) {
-            return null;
-        }
+    private void start(Scan scan) {
+        List<World> worlds = new ArrayList<>(Bukkit.getWorlds());
+        Map<World, Map<Metric, Integer>> limits = new HashMap<>();
+        worlds.forEach(world -> limits.put(world, ChunkInspector.limitsOf(world)));
 
-        World world = chunk.getWorld();
-        int totalEntities = chunk.getEntities().length;
-
-        ChunkDataCache.ChunkData data = ChunkUtils.performCompleteChunkAnalysis(chunk);
-        int livingEntities = data != null ? data.getLivingEntities() : 0;
-
-        int tileEntities = 0;
-        try {
-            tileEntities = chunk.getTileEntities().length;
-        } catch (Exception ignored) {
-            // Some server forks throw on partially-loaded chunks; zero is acceptable.
-        }
-
-        boolean playerNearby = false;
-        int centerX = (chunk.getX() << 4) + 8;
-        int centerZ = (chunk.getZ() << 4) + 8;
-        for (Player player : playersInWorld) {
-            double dx = player.getLocation().getX() - centerX;
-            double dz = player.getLocation().getZ() - centerZ;
-            if ((dx * dx + dz * dz) <= (128 * 128)) {
-                playerNearby = true;
-                break;
+        RegionizedSweeper.sweep(worlds, "diagnose", chunk -> {
+            ChunkContents contents = ChunkInspector.inspect(chunk, false, limits.get(chunk.getWorld()));
+            record(scan, contents);
+            if (load(contents) >= INTERESTING_LOAD || ChunkInspector.hasCountedMachines(chunk)) {
+                scan.busy.add(contents);
             }
-        }
-
-        ChunkSnapshot snapshot = new ChunkSnapshot(world.getName(), chunk.getX(), chunk.getZ(),
-                totalEntities, livingEntities, tileEntities, playerNearby);
-
-        AdaptiveThresholdEngine adaptive = AdaptiveThresholdEngine.getInstance();
-
-        // Mobs
-        addMetric(snapshot, "mobs", livingEntities,
-                adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.MOBS,
-                        ConfigManager.getMaxMobsPerChunk(world)));
-
-        // Total entity ceiling
-        addMetric(snapshot, "entities", totalEntities,
-                adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.ENTITIES,
-                        ConfigManager.getMaxEntitiesPerChunk(world)));
-
-        if (data != null) {
-            addMetric(snapshot, "hoppers", data.getBlockCount(Material.HOPPER),
-                    adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.STORAGE,
-                            ConfigManager.getMaxHoppersPerChunk(world)));
-            addMetric(snapshot, "chests", data.getCustomCount("all_chests"),
-                    adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.STORAGE,
-                            ConfigManager.getMaxChestsPerChunk(world)));
-            addMetric(snapshot, "furnaces", data.getCustomCount("all_furnaces"),
-                    adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.STORAGE,
-                            ConfigManager.getMaxFurnacesPerChunk(world)));
-            addMetric(snapshot, "shulker_boxes", data.getCustomCount("all_shulker_boxes"),
-                    adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.STORAGE,
-                            ConfigManager.getMaxShulkerBoxesPerChunk(world)));
-            addMetric(snapshot, "barrels", data.getBlockCount(Material.BARREL),
-                    adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.STORAGE,
-                            ConfigManager.getMaxBarrelsPerChunk(world)));
-            addMetric(snapshot, "droppers", data.getBlockCount(Material.DROPPER),
-                    adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.STORAGE,
-                            ConfigManager.getMaxDroppersPerChunk(world)));
-            addMetric(snapshot, "dispensers", data.getBlockCount(Material.DISPENSER),
-                    adaptive.getEffectiveLimit(AdaptiveThresholdEngine.LimitCategory.STORAGE,
-                            ConfigManager.getMaxDispensersPerChunk(world)));
-        }
-
-        return snapshot;
+            return 1;
+        }, result -> countBlocks(scan));
     }
 
-    private void addMetric(ChunkSnapshot snapshot, String name, int count, int limit) {
-        if (count <= 0 || limit <= 0) {
-            return; // Nothing to report, or the limit is disabled.
-        }
-        snapshot.counts.put(name, count);
-        snapshot.limits.put(name, limit);
+    private static void record(Scan scan, ChunkContents contents) {
+        scan.chunks.incrementAndGet();
+        scan.entities.addAndGet(contents.getEntities());
+        scan.mobs.addAndGet(contents.getCount(Metric.MOBS));
+        scan.items.addAndGet(contents.getItems());
+        scan.villagers.addAndGet(contents.getVillagers());
+        scan.hoppers.addAndGet(contents.getCount(Metric.HOPPERS));
+        scan.worldTotals.merge(contents.getWorld(), new int[]{1, contents.getEntities()},
+                (a, b) -> new int[]{a[0] + b[0], a[1] + b[1]});
     }
 
-    /**
-     * Scores the snapshots and assembles the final report.
-     *
-     * Runs off the main thread; must not call into Bukkit.
-     */
-    private DiagnosticsReport buildReport(List<ChunkSnapshot> snapshots,
-                                          Map<String, Integer> entitiesByWorld,
-                                          Map<String, Integer> chunksByWorld,
-                                          int totalEntities,
-                                          int worldsScanned,
-                                          long startedAt) {
-
-        // Intervention history, grouped by chunk. A chunk the plugin keeps having to
-        // clean up is a stronger signal than a chunk that is merely full right now.
-        Map<String, Integer> interventionsByChunk = new ConcurrentHashMap<>();
-        Map<String, Integer> interventionsByType = new LinkedHashMap<>();
-
-        try {
-            long since = System.currentTimeMillis() - (60L * 60L * 1000L); // last hour
-            for (ActionLogger.ActionRecord record : ActionLogger.getInstance().getSince(since)) {
-                String type = record.getType().name();
-                interventionsByType.merge(type, 1, Integer::sum);
-
-                String chunkKey = record.getChunkKey();
-                if (chunkKey != null && !chunkKey.isEmpty()) {
-                    interventionsByChunk.merge(chunkKey, 1, Integer::sum);
-                }
-            }
-        } catch (Exception ignored) {
-            // History is a bonus signal; its absence must not fail the report.
+    /** Relative weight of a chunk: 1 is about one limit fully used. */
+    private static double load(ChunkContents contents) {
+        double load = contents.getItems() / 100.0 + contents.getVillagers() / 20.0
+                + contents.getRedstoneRate() / Math.max(1, RedstoneCircuitTracker.getChangeLimitPerSecond());
+        for (Map.Entry<Metric, int[]> entry : contents.getPresent().entrySet()) {
+            int limit = entry.getValue()[1];
+            // Without a limit, compare with a value that is clearly high.
+            double used = entry.getValue()[0] / (double) (limit > 0 ? limit : 50);
+            Metric metric = entry.getKey();
+            load += used * (metric == Metric.MOBS ? 1.5 : metric == Metric.HOPPERS ? 1.0 : 0.3);
         }
+        return load;
+    }
 
-        List<ChunkDiagnostic> diagnostics = new ArrayList<>();
-
-        for (ChunkSnapshot snapshot : snapshots) {
-            List<MetricFinding> findings = new ArrayList<>();
-            double score = 0.0;
-
-            for (Map.Entry<String, Integer> entry : snapshot.counts.entrySet()) {
-                String metric = entry.getKey();
-                int count = entry.getValue();
-                int limit = snapshot.limits.getOrDefault(metric, 0);
-
-                MetricFinding finding = new MetricFinding(metric, count, limit);
-                findings.add(finding);
-
-                double ratio = finding.getRatio();
-
-                // Percentage of limit is the base contribution. Exceeding a limit is
-                // weighted far more heavily than approaching it, because the former
-                // is an active problem and the latter is merely worth watching.
-                double contribution = ratio * 100.0;
-                if (ratio > 1.0) {
-                    contribution += (ratio - 1.0) * 150.0;
-                }
-                score += contribution;
+    /** Second pass: pistons, observers and TNT of the busiest chunks. */
+    private void countBlocks(Scan scan) {
+        List<ChunkContents> busiest = sorted(scan.busy);
+        List<ChunkContents> targets = busiest.subList(0, Math.min(BLOCK_SCAN_CHUNKS, busiest.size()));
+        if (targets.isEmpty()) {
+            finish(scan, busiest);
+            return;
+        }
+        AtomicInteger remaining = new AtomicInteger(targets.size());
+        Runnable done = () -> {
+            if (remaining.decrementAndGet() == 0) {
+                SchedulerWrapper.runTask(() -> finish(scan, sorted(busiest)));
             }
-
-            String chunkKey = snapshot.worldName + "_" + snapshot.chunkX + "_" + snapshot.chunkZ;
-            int interventions = interventionsByChunk.getOrDefault(chunkKey, 0);
-
-            // Each recorded intervention in the last hour adds to the score, capped so
-            // history can inform the ranking without completely dominating it.
-            score += Math.min(interventions * 15.0, 150.0);
-
-            // Chunks with no players nearby are cheaper to fix (unload or clean) and
-            // less likely to be a build someone cares about, so nudge them up.
-            if (!snapshot.playerNearby) {
-                score *= 1.15;
-            }
-
-            // Only keep chunks that are actually interesting. Without this the report
-            // would be thousands of empty chunks scoring near zero.
-            if (score < 25.0 && interventions == 0) {
+        };
+        for (ChunkContents contents : new ArrayList<>(targets)) {
+            World world = Bukkit.getWorld(contents.getWorld());
+            if (world == null) {
+                done.run();
                 continue;
             }
-
-            findings.sort(Comparator.comparingDouble(MetricFinding::getRatio).reversed());
-
-            diagnostics.add(new ChunkDiagnostic(
-                    snapshot.worldName, snapshot.chunkX, snapshot.chunkZ,
-                    snapshot.totalEntities, snapshot.livingEntities, snapshot.tileEntities,
-                    findings, interventions, score, snapshot.playerNearby));
+            SchedulerWrapper.runTaskForRegion(world, contents.getX(), contents.getZ(), () -> {
+                if (!world.isChunkLoaded(contents.getX(), contents.getZ())) {
+                    done.run();
+                    return;
+                }
+                ChunkSnapshot snapshot = world.getChunkAt(contents.getX(), contents.getZ())
+                        .getChunkSnapshot(false, false, false);
+                int min = world.getMinHeight();
+                int max = world.getMaxHeight();
+                SchedulerWrapper.runTaskAsynchronously(() -> {
+                    try {
+                        Map<Material, Integer> blocks = ChunkBlockCounter.countInSnapshot(snapshot, min, max);
+                        contents.add(Metric.PISTONS, blocks.getOrDefault(Material.PISTON, 0)
+                                + blocks.getOrDefault(Material.STICKY_PISTON, 0));
+                        contents.add(Metric.OBSERVERS, blocks.getOrDefault(Material.OBSERVER, 0));
+                        contents.add(Metric.TNT, blocks.getOrDefault(Material.TNT, 0));
+                    } finally {
+                        done.run();
+                    }
+                });
+            });
         }
-
-        diagnostics.sort(Comparator.comparingDouble(ChunkDiagnostic::getScore).reversed());
-
-        // Server-wide context
-        double tps = TPSMonitor.getCurrentTPS();
-        long maxMem = Runtime.getRuntime().maxMemory();
-        long usedMem = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
-        double memPercent = maxMem > 0 ? ((double) usedMem / maxMem) * 100.0 : 0.0;
-
-        List<TPSMonitor.LagSpike> spikes;
-        try {
-            List<TPSMonitor.LagSpike> all = TPSMonitor.getRecentLagSpikes();
-            spikes = all.size() > 5 ? new ArrayList<>(all.subList(all.size() - 5, all.size()))
-                    : new ArrayList<>(all);
-        } catch (Exception e) {
-            spikes = new ArrayList<>();
-        }
-
-        String serverState;
-        try {
-            serverState = EmergencyController.getInstance().getCurrentState().name();
-        } catch (Exception e) {
-            serverState = "UNKNOWN";
-        }
-
-        List<String> observations = deriveObservations(
-                diagnostics, tps, memPercent, totalEntities, entitiesByWorld,
-                chunksByWorld, interventionsByType);
-
-        return new DiagnosticsReport(
-                System.currentTimeMillis(),
-                System.currentTimeMillis() - startedAt,
-                snapshots.size(),
-                worldsScanned,
-                tps, memPercent, usedMem / 1024 / 1024, maxMem / 1024 / 1024,
-                serverState, diagnostics,
-                entitiesByWorld, chunksByWorld, interventionsByType,
-                spikes, totalEntities, observations);
     }
 
-    /**
-     * Turns the measurements into plain-language conclusions.
-     *
-     * This is the difference between a dashboard and a diagnosis. Numbers alone
-     * still leave the operator to work out what they mean.
-     */
-    private List<String> deriveObservations(List<ChunkDiagnostic> diagnostics,
-                                            double tps, double memPercent, int totalEntities,
-                                            Map<String, Integer> entitiesByWorld,
-                                            Map<String, Integer> chunksByWorld,
-                                            Map<String, Integer> interventionsByType) {
-        List<String> observations = new ArrayList<>();
-
-        // Is there anything wrong at all?
-        if (tps >= 19.0 && memPercent < 80.0 && diagnostics.isEmpty()) {
-            observations.add("No performance problems detected. TPS and memory are healthy " +
-                    "and no chunk is close to its limits.");
-            return observations;
-        }
-
-        // Concentration analysis: is the load in a few chunks or spread everywhere?
-        if (!diagnostics.isEmpty()) {
-            double totalScore = 0.0;
-            for (ChunkDiagnostic diagnostic : diagnostics) {
-                totalScore += diagnostic.getScore();
-            }
-            double topFiveScore = 0.0;
-            for (ChunkDiagnostic diagnostic : diagnostics.subList(0, Math.min(5, diagnostics.size()))) {
-                topFiveScore += diagnostic.getScore();
-            }
-
-            if (totalScore > 0 && (topFiveScore / totalScore) > 0.5) {
-                ChunkDiagnostic worst = diagnostics.get(0);
-                MetricFinding cause = worst.getPrimaryCause();
-                observations.add("Load is concentrated: the top 5 chunks account for " +
-                        Math.round((topFiveScore / totalScore) * 100) + "% of all detected pressure. " +
-                        "Fixing a handful of locations will likely resolve most of it, starting with " +
-                        worst.getWorldName() + " at " + worst.getCenterBlockX() + ", " + worst.getCenterBlockZ() +
-                        (cause != null ? " (" + cause.getCount() + " " + cause.getMetric() + ")" : "") + ".");
-            } else if (diagnostics.size() > 20) {
-                observations.add("Load is spread across " + diagnostics.size() + " chunks rather than " +
-                        "concentrated in a few. This usually points to global settings being too permissive " +
-                        "rather than one bad build. Consider a stricter profile via /lagxpert profile.");
-            }
-
-            // What kind of thing is the dominant problem?
-            Map<String, Integer> causeTally = new LinkedHashMap<>();
-            for (ChunkDiagnostic diagnostic : diagnostics.subList(0, Math.min(25, diagnostics.size()))) {
-                for (MetricFinding violation : diagnostic.getViolations()) {
-                    causeTally.merge(violation.getMetric(), 1, Integer::sum);
-                }
-            }
-            String dominant = null;
-            int dominantCount = 0;
-            for (Map.Entry<String, Integer> entry : causeTally.entrySet()) {
-                if (entry.getValue() > dominantCount) {
-                    dominant = entry.getKey();
-                    dominantCount = entry.getValue();
-                }
-            }
-            if (dominant != null && dominantCount >= 3) {
-                observations.add("The most common violation is '" + dominant + "', over its limit in " +
-                        dominantCount + " of the top chunks. Lowering that limit, or dealing with the " +
-                        "builds responsible, will have the widest effect.");
-            }
-        }
-
-        // Memory pressure is a distinct failure mode from tick pressure.
-        if (memPercent >= 90.0) {
-            observations.add("Memory usage is at " + Math.round(memPercent) + "%. At this level " +
-                    "garbage collection pauses alone can cause the lag you are seeing, independently " +
-                    "of entity or block counts. Consider raising the heap size.");
-        } else if (memPercent >= 80.0) {
-            observations.add("Memory usage is at " + Math.round(memPercent) + "%, which is high enough " +
-                    "that GC pauses may be contributing.");
-        }
-
-        // Entity totals relative to loaded chunks.
-        int totalChunks = 0;
-        for (int count : chunksByWorld.values()) {
-            totalChunks += count;
-        }
-        if (totalChunks > 0) {
-            double perChunk = (double) totalEntities / totalChunks;
-            if (perChunk > 8.0) {
-                observations.add(String.format(
-                        "Average entity density is %.1f per loaded chunk across %d chunks (%d entities total), " +
-                                "which is high. Entity cleanup and mob limits are the levers here.",
-                        perChunk, totalChunks, totalEntities));
-            }
-        }
-
-        // Which world is carrying the load?
-        String heaviestWorld = null;
-        int heaviestCount = 0;
-        for (Map.Entry<String, Integer> entry : entitiesByWorld.entrySet()) {
-            if (entry.getValue() > heaviestCount) {
-                heaviestWorld = entry.getKey();
-                heaviestCount = entry.getValue();
-            }
-        }
-        if (heaviestWorld != null && totalEntities > 0 && heaviestCount > totalEntities * 0.6) {
-            observations.add("World '" + heaviestWorld + "' holds " +
-                    Math.round((heaviestCount * 100.0) / totalEntities) + "% of all entities (" +
-                    heaviestCount + "). Per-world limits for that world may be worth tightening.");
-        }
-
-        // Is the plugin already working hard to compensate?
-        int totalInterventions = 0;
-        for (int count : interventionsByType.values()) {
-            totalInterventions += count;
-        }
-        if (totalInterventions > 200) {
-            observations.add("LagXpert performed " + totalInterventions + " corrective actions in the last " +
-                    "hour. The server is being held together by cleanup rather than by sane limits; " +
-                    "the underlying builds or settings need attention.");
-        }
-
-        // TPS present but nothing found is itself informative.
-        if (tps < 18.0 && diagnostics.isEmpty()) {
-            observations.add(String.format(
-                    "TPS is %.1f but no chunk exceeded its limits. The cause is likely outside LagXpert's " +
-                            "scope: another plugin, world generation, disk I/O, or an undersized host.", tps));
-        }
-
-        if (observations.isEmpty()) {
-            observations.add("Some chunks are approaching their limits but nothing is critical yet.");
-        }
-
-        return observations;
+    private static List<ChunkContents> sorted(Iterable<ChunkContents> chunks) {
+        Map<ChunkContents, Double> loads = new HashMap<>();
+        chunks.forEach(chunk -> loads.put(chunk, load(chunk)));
+        List<ChunkContents> result = new ArrayList<>(loads.keySet());
+        result.sort(Comparator.comparing((ChunkContents chunk) -> loads.get(chunk)).reversed());
+        return result.size() > KEPT_CHUNKS ? new ArrayList<>(result.subList(0, KEPT_CHUNKS)) : result;
     }
 
-    /**
-     * Clears the cached report, forcing the next request to rescan.
-     */
-    public void invalidateCache() {
-        cachedReport = null;
+    private void finish(Scan scan, List<ChunkContents> hotspots) {
+        DiagnosticsReport report;
+        List<Consumer<DiagnosticsReport>> callbacks;
+        ServerHealth health = ServerHealth.now();
+        List<Finding> findings = new Analysis(scan, health, hotspots).run();
+        report = new DiagnosticsReport(scan, health, hotspots, findings);
+        synchronized (this) {
+            if (running != scan) {
+                return; // Timed out and replaced by a newer scan.
+            }
+            running = null;
+            lastReport = report;
+            callbacks = new ArrayList<>(waiting);
+            waiting.clear();
+        }
+        for (Consumer<DiagnosticsReport> callback : callbacks) {
+            try {
+                callback.accept(report);
+            } catch (RuntimeException e) {
+                LagXpert.getInstance().getLogger().log(Level.WARNING, "Could not show the diagnosis", e);
+            }
+        }
+    }
+
+    // ─── From numbers to conclusions ────────────────────────────────────
+
+    private static final class Analysis {
+
+        private static final int MANY_ITEMS = 1500;
+        private static final int MANY_VILLAGERS = 200;
+        private static final int MANY_HOPPERS = 1500;
+        private static final int MANY_ENTITIES = 4000;
+        private static final long HOUR = 3_600_000L;
+
+        private final Scan scan;
+        private final ServerHealth health;
+        private final List<ChunkContents> hotspots;
+        private final boolean slow;
+        /** Something found is big enough to be the reason for slow ticks. */
+        private boolean explained;
+        private final List<Finding> findings = new ArrayList<>();
+
+        Analysis(Scan scan, ServerHealth health, List<ChunkContents> hotspots) {
+            this.scan = scan;
+            this.health = health;
+            this.hotspots = hotspots;
+            this.slow = health.getLevel() == ServerHealth.Level.STRUGGLING
+                    || health.getCause().equals("ticks");
+        }
+
+        List<Finding> run() {
+            if (!ServerHealth.isMeasured()) {
+                add("monitoring-off", Severity.WARNING, none());
+            }
+            memory();
+            overLimit("mob-chunks", Metric.MOBS);
+            overLimit("hopper-chunks", Metric.HOPPERS);
+            spreadEntities();
+            items();
+            chunks();
+            redstone();
+            otherLimits();
+            freezes();
+            unexplained();
+            if (findings.isEmpty()) {
+                add("nothing", Severity.INFO, none());
+            }
+            findings.sort(Comparator.comparing(Finding::getSeverity).reversed());
+            return findings;
+        }
+
+        private void memory() {
+            if (health.getMemory() >= ConfigManager.getMemoryWarningThreshold()) {
+                explained = true;
+                add("memory", health.getMemory() >= ConfigManager.getMemoryCriticalThreshold()
+                                ? Severity.CRITICAL : Severity.WARNING, none(),
+                        "memory", Math.round(health.getMemory()),
+                        "max", Runtime.getRuntime().maxMemory() / (1024 * 1024));
+            }
+        }
+
+        private void overLimit(String id, Metric metric) {
+            List<ChunkContents> over = new ArrayList<>();
+            int surplus = 0;
+            for (ChunkContents chunk : hotspots) {
+                if (chunk.isOver(metric)) {
+                    over.add(chunk);
+                    surplus += chunk.getCount(metric) - chunk.getLimit(metric);
+                }
+            }
+            if (over.isEmpty()) {
+                return;
+            }
+            over.sort(Comparator.comparingInt((ChunkContents chunk) -> chunk.getCount(metric)).reversed());
+            ChunkContents worst = over.get(0);
+            boolean heavy = surplus >= 100 || worst.getCount(metric) >= 3 * worst.getLimit(metric);
+            explained |= heavy;
+            add(id, slow && heavy ? Severity.CRITICAL : Severity.WARNING, over,
+                    "chunks", over.size(), "surplus", surplus, "worst", worst.getCount(metric),
+                    "limit", worst.getLimit(metric), "types", worst.describeMobs(3),
+                    "share", percent(worst.getCount(metric),
+                            metric == Metric.MOBS ? scan.mobs.get() : scan.hoppers.get()));
+        }
+
+        /** Many entities without a single bad chunk: no hotspot, a general problem. */
+        private void spreadEntities() {
+            int mobs = scan.mobs.get();
+            explained |= mobs >= MANY_ENTITIES;
+            if (mobs >= MANY_ENTITIES || (slow && mobs >= MANY_ENTITIES / 4 && !has("mob-chunks"))) {
+                add("many-mobs", slow ? Severity.WARNING : Severity.INFO, none(), "mobs", mobs,
+                        "players", Bukkit.getOnlinePlayers().size());
+            }
+            if (scan.villagers.get() >= MANY_VILLAGERS) {
+                List<ChunkContents> places = top(Comparator.comparingInt(ChunkContents::getVillagers));
+                places.removeIf(chunk -> chunk.getVillagers() < 5);
+                add("villagers", slow ? Severity.WARNING : Severity.INFO, places, "count", scan.villagers.get());
+            }
+            if (scan.hoppers.get() >= MANY_HOPPERS && !has("hopper-chunks")) {
+                List<ChunkContents> places = top(Comparator.comparingInt(chunk -> chunk.getCount(Metric.HOPPERS)));
+                add("many-hoppers", slow ? Severity.WARNING : Severity.INFO, places, "count", scan.hoppers.get());
+            }
+        }
+
+        private void items() {
+            if (scan.items.get() >= MANY_ITEMS) {
+                List<ChunkContents> places = top(Comparator.comparingInt(ChunkContents::getItems));
+                places.removeIf(chunk -> chunk.getItems() < 50);
+                add(ConfigManager.isItemCleanerModuleEnabled() ? "items" : "items-cleaner-off",
+                        slow ? Severity.WARNING : Severity.INFO, places, "count", scan.items.get());
+            }
+        }
+
+        private void chunks() {
+            int loaded = scan.chunks.get();
+            int players = Bukkit.getOnlinePlayers().size();
+            int side = 2 * Bukkit.getViewDistance() + 5;
+            int expected = players * side * side;
+            int warnAt = ConfigManager.getMaxLoadedChunksWarning();
+            // Spawn chunks and portals keep some chunks loaded on every server.
+            int normal = expected + 1500 * Bukkit.getWorlds().size();
+            if (loaded > normal && loaded > 3000) {
+                explained = true;
+                add("chunks-without-players", slow || health.getCause().equals("memory")
+                                ? Severity.WARNING : Severity.INFO, none(),
+                        "chunks", loaded, "players", players, "expected", expected);
+            } else if ((warnAt > 0 && loaded > warnAt) || (slow && loaded > 5000)) {
+                explained = true;
+                add("many-chunks", slow ? Severity.WARNING : Severity.INFO, none(), "chunks", loaded,
+                        "players", players, "view", Bukkit.getViewDistance());
+            }
+        }
+
+        private void redstone() {
+            double limit = Math.max(1, RedstoneCircuitTracker.getChangeLimitPerSecond());
+            List<ChunkContents> busy = new ArrayList<>(hotspots);
+            busy.removeIf(chunk -> chunk.getRedstoneRate() < limit * 0.75);
+            if (!busy.isEmpty()) {
+                busy.sort(Comparator.comparingDouble(ChunkContents::getRedstoneRate).reversed());
+                double worst = busy.get(0).getRedstoneRate();
+                explained |= worst >= limit;
+                add("redstone-now", worst < limit ? Severity.INFO : slow ? Severity.CRITICAL : Severity.WARNING,
+                        busy, "chunks", busy.size(), "rate", Math.round(worst));
+                return;
+            }
+            int clocks = 0;
+            Map<String, ChunkContents> places = new HashMap<>();
+            for (ActionLogger.ActionRecord record
+                    : ActionLogger.getInstance().getSince(System.currentTimeMillis() - HOUR)) {
+                ActionLogger.ActionType type = record.getType();
+                if (type == ActionLogger.ActionType.REDSTONE_DISABLED
+                        || type == ActionLogger.ActionType.REDSTONE_CIRCUIT_BROKEN) {
+                    clocks++;
+                    for (ChunkContents chunk : hotspots) {
+                        if ((chunk.getWorld() + "_" + chunk.getX() + "_" + chunk.getZ())
+                                .equals(record.getChunkKey())) {
+                            places.put(record.getChunkKey(), chunk);
+                        }
+                    }
+                }
+            }
+            if (clocks > 0) {
+                add("redstone", Severity.WARNING, new ArrayList<>(places.values()), "count", clocks);
+            }
+        }
+
+        /** Storage and machine limits that are exceeded but rarely cost much time. */
+        private void otherLimits() {
+            List<ChunkContents> places = new ArrayList<>();
+            Map<Metric, Integer> exceeded = new TreeMap<>();
+            for (ChunkContents chunk : hotspots) {
+                boolean any = false;
+                for (Metric metric : Metric.values()) {
+                    if (metric != Metric.MOBS && metric != Metric.HOPPERS && chunk.isOver(metric)) {
+                        exceeded.merge(metric, 1, Integer::sum);
+                        any = true;
+                    }
+                }
+                if (any) {
+                    places.add(chunk);
+                }
+            }
+            if (!places.isEmpty()) {
+                List<String> names = new ArrayList<>();
+                exceeded.keySet().forEach(metric -> names.add(metric.getDisplayName()));
+                add("other-limits", Severity.INFO, places, "chunks", places.size(),
+                        "what", String.join(", ", names));
+            }
+        }
+
+        private void freezes() {
+            if (health.getFreezes() == 0) {
+                return;
+            }
+            boolean memory = health.getMemoryFreezes() * 2 >= health.getFreezes();
+            if (memory && has("memory")) {
+                return;
+            }
+            add(memory ? "freezes-memory" : "freezes",
+                    health.getFreezes() >= 3 ? Severity.WARNING : Severity.INFO, none(),
+                    "count", health.getFreezes(), "cause", lastCause());
+        }
+
+        private String lastCause() {
+            List<TPSMonitor.LagSpike> spikes =
+                    TPSMonitor.getRecentLagSpikes();
+            return spikes.isEmpty() ? "-" : spikes.get(spikes.size() - 1).getPossibleCause();
+        }
+
+        /** Ticks are slow and nothing above costs enough to be the reason. */
+        private void unexplained() {
+            if (!slow || explained) {
+                return;
+            }
+            add("unexplained", Severity.CRITICAL, none(), "tps", ServerHealth.one(health.getTps()));
+        }
+
+        private List<ChunkContents> top(Comparator<ChunkContents> order) {
+            List<ChunkContents> chunks = new ArrayList<>(hotspots);
+            chunks.sort(order.reversed());
+            return new ArrayList<>(chunks.subList(0, Math.min(10, chunks.size())));
+        }
+
+        private boolean has(String id) {
+            return findings.stream().anyMatch(finding -> finding.id.equals(id));
+        }
+
+        private static List<ChunkContents> none() {
+            return Collections.emptyList();
+        }
+
+        private static int percent(int part, int total) {
+            return total <= 0 ? 0 : (int) Math.round(part * 100.0 / total);
+        }
+
+        private void add(String id, Severity severity, List<ChunkContents> places, Object... namesAndValues) {
+            Map<String, Object> values = new HashMap<>();
+            for (int i = 0; i + 1 < namesAndValues.length; i += 2) {
+                values.put(String.valueOf(namesAndValues[i]), namesAndValues[i + 1]);
+            }
+            findings.add(new Finding(id, severity, values, places));
+        }
     }
 }

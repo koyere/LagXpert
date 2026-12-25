@@ -1,15 +1,10 @@
 package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
+import me.koyere.lagxpert.config.YamlFiles;
 import me.koyere.lagxpert.tasks.ItemCleanerTask;
 import me.koyere.lagxpert.utils.ConfigManager;
-import me.koyere.lagxpert.utils.SchedulerWrapper;
-import org.bukkit.Bukkit;
-import org.bukkit.Chunk;
-import org.bukkit.World;
-import org.bukkit.entity.Entity;
-import org.bukkit.entity.LivingEntity;
-import org.bukkit.entity.Player;
+import org.bukkit.configuration.file.FileConfiguration;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -34,13 +29,13 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * Safety properties:
  * <ul>
- *   <li>Every action is dispatched through {@link SchedulerWrapper} so it never
+ *   <li>Every action is handed to the scheduler so it never
  *       runs on the thread that evaluated the state transition, and never blocks
  *       the controller's listener notification loop.</li>
  *   <li>Forced cleanups are guarded by a CAS latch plus a cooldown, so a state
  *       that flaps cannot stack cleanup cycles on top of each other.</li>
- *   <li>Entity mutation is dispatched per chunk, which is the only form that is
- *       correct on Folia's regionised threading.</li>
+ *   <li>Mobs are frozen and released only through {@link MobAIOptimizer}, which
+ *       tags them and touches each one on the thread that owns it.</li>
  * </ul>
  */
 public class EmergencyResponseCoordinator implements EmergencyController.StateChangeListener {
@@ -83,19 +78,17 @@ public class EmergencyResponseCoordinator implements EmergencyController.StateCh
      * Safe to call repeatedly for reloads.
      */
     public void loadConfig() {
-        java.io.File file = new java.io.File(
-                LagXpert.getInstance().getDataFolder(), "emergency-controller.yml");
-        if (!file.exists()) {
-            return;
-        }
-
-        org.bukkit.configuration.file.FileConfiguration config =
-                org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file);
+        FileConfiguration config = YamlFiles.load("emergency-controller.yml");
 
         this.forcedCleanupEnabled = config.getBoolean("actions.forced-item-cleanup.enabled", true);
         this.forcedCleanupCooldownMs =
                 config.getLong("actions.forced-item-cleanup.cooldown-seconds", 60) * 1000L;
         this.aiFreezeEnabled = config.getBoolean("actions.ai-freeze.enabled", true);
+
+        // A reload may switch the freeze off while it is applied.
+        if (!aiFreezeEnabled && aiFrozen.get()) {
+            liftAiFreeze();
+        }
     }
 
     /**
@@ -110,10 +103,16 @@ public class EmergencyResponseCoordinator implements EmergencyController.StateCh
         }
         EmergencyController.getInstance().addStateChangeListener(this);
         registered = true;
+        // Carries out the freeze, and repairs mobs left frozen by a crash.
+        MobAIOptimizer.getInstance().start();
+        // Registering again during an emergency gets no transition to react to.
+        if (EmergencyController.getInstance().shouldFreezeAllAI()) {
+            applyAiFreeze(EmergencyController.getInstance().getCurrentState());
+        }
 
         if (ConfigManager.isDebugEnabled()) {
             LagXpert.getInstance().getLogger().info(
-                    "[EmergencyResponseCoordinator] Registered as state change listener.");
+                    "Registered as state change listener.");
         }
     }
 
@@ -141,14 +140,14 @@ public class EmergencyResponseCoordinator implements EmergencyController.StateCh
             if (controller.shouldFreezeAllAI()) {
                 applyAiFreeze(newState);
             } else if (aiFrozen.get()) {
-                liftAiFreeze(newState);
+                liftAiFreeze();
             }
 
         } catch (Exception e) {
             // A failure here must never propagate into the controller's loop,
             // or one bad response would stop every other listener from running.
             LagXpert.getInstance().getLogger().warning(
-                    "[EmergencyResponseCoordinator] Error handling transition " +
+                    "Error handling transition " +
                             oldState + " -> " + newState + ": " + e.getMessage());
         }
     }
@@ -169,14 +168,14 @@ public class EmergencyResponseCoordinator implements EmergencyController.StateCh
         if (last != 0L && (now - last) < forcedCleanupCooldownMs) {
             if (ConfigManager.isDebugEnabled()) {
                 LagXpert.getInstance().getLogger().info(
-                        "[EmergencyResponseCoordinator] Forced cleanup suppressed by cooldown (" +
+                        "Forced cleanup suppressed by cooldown (" +
                                 ((forcedCleanupCooldownMs - (now - last)) / 1000) + "s remaining).");
             }
             return;
         }
 
-        // CAS latch: if a forced cleanup is already in flight, do nothing.
-        if (!forcedCleanupRunning.compareAndSet(false, true)) {
+        // Do not stack cleanups, but do not wait for ever on one that got lost either.
+        if (!forcedCleanupRunning.compareAndSet(false, true) && now - last < 600_000L) {
             return;
         }
         lastForcedCleanupAt.set(now);
@@ -191,7 +190,7 @@ public class EmergencyResponseCoordinator implements EmergencyController.StateCh
                     forcedCleanupCount.incrementAndGet();
 
                     LagXpert.getInstance().getLogger().info(
-                            "[EmergencyResponseCoordinator] Forced item cleanup in state " +
+                            "Forced item cleanup in state " +
                                     state.name() + " removed " + removed + " item(s).");
 
                     ActionLogger.getInstance().log(
@@ -209,138 +208,31 @@ public class EmergencyResponseCoordinator implements EmergencyController.StateCh
             // no further forced cleanup would ever be permitted.
             forcedCleanupRunning.set(false);
             LagXpert.getInstance().getLogger().warning(
-                    "[EmergencyResponseCoordinator] Forced item cleanup failed to start: " + e.getMessage());
+                    "Forced item cleanup failed to start: " + e.getMessage());
         }
     }
 
     /**
-     * Disables AI on every living entity in every loaded chunk.
-     *
-     * This is deliberately blunt and is only reachable from the most severe
-     * states. Dispatch is per chunk so that it remains correct under Folia.
+     * Stops every mob until the server recovers. MobAIOptimizer does the work, so
+     * the freeze follows the same rules and leaves the same tags as its own checks.
      */
     private void applyAiFreeze(EmergencyController.ServerState state) {
-        if (!aiFreezeEnabled) {
+        if (!aiFreezeEnabled || !aiFrozen.compareAndSet(false, true)) {
             return;
         }
-        // Only apply once per freeze episode.
-        if (!aiFrozen.compareAndSet(false, true)) {
-            return;
-        }
-
         aiFreezeCount.incrementAndGet();
         LagXpert.getInstance().getLogger().warning(
-                "[EmergencyResponseCoordinator] Freezing mob AI server-wide (state: " + state.name() + ").");
-
-        forEachLoadedChunk(chunk -> {
-            int affected = 0;
-            for (Entity entity : chunk.getEntities()) {
-                if (!(entity instanceof LivingEntity) || entity instanceof Player) {
-                    continue;
-                }
-                if (entity.hasMetadata("NPC")) {
-                    continue; // Leave Citizens-style NPCs alone.
-                }
-                LivingEntity living = (LivingEntity) entity;
-                if (living.hasAI()) {
-                    living.setAI(false);
-                    affected++;
-                }
-            }
-            if (affected > 0) {
-                ActionLogger.getInstance().log(
-                        ActionLogger.ActionType.AI_DISABLED,
-                        chunk.getWorld().getName(),
-                        chunkKey(chunk),
-                        "Emergency AI freeze",
-                        affected, "emergency", true, 0);
-            }
-        });
+                "Freezing mob AI server-wide (state: " + state.name() + ").");
+        MobAIOptimizer.getInstance().setFrozen(true);
     }
 
-    /**
-     * Re-enables AI after a freeze, respecting the operator's own mobs.yml rules.
-     *
-     * Mobs that are disabled by type or world configuration stay disabled; only
-     * the ones frozen purely because of the emergency are re-animated.
-     */
-    private void liftAiFreeze(EmergencyController.ServerState state) {
+    /** Releases the mobs stopped by the freeze. Those stopped by mobs.yml rules stay stopped. */
+    private void liftAiFreeze() {
         if (!aiFrozen.compareAndSet(true, false)) {
             return;
         }
-
-        LagXpert.getInstance().getLogger().info(
-                "[EmergencyResponseCoordinator] Lifting mob AI freeze (state: " + state.name() + ").");
-
-        MobAIOptimizer optimizer = MobAIOptimizer.getInstance();
-
-        forEachLoadedChunk(chunk -> {
-            int affected = 0;
-            for (Entity entity : chunk.getEntities()) {
-                if (!(entity instanceof LivingEntity) || entity instanceof Player) {
-                    continue;
-                }
-                if (entity.hasMetadata("NPC")) {
-                    continue;
-                }
-                LivingEntity living = (LivingEntity) entity;
-
-                // Respect configuration-driven AI suppression.
-                if (optimizer.isAiDisabledByConfig(living)) {
-                    continue;
-                }
-                if (!living.hasAI()) {
-                    living.setAI(true);
-                    affected++;
-                }
-            }
-            if (affected > 0) {
-                ActionLogger.getInstance().log(
-                        ActionLogger.ActionType.AI_ENABLED,
-                        chunk.getWorld().getName(),
-                        chunkKey(chunk),
-                        "Emergency AI freeze lifted",
-                        affected, "recovery", true, 0);
-            }
-        });
-    }
-
-    /**
-     * Dispatches a per-chunk action across every loaded chunk in every world.
-     *
-     * Each chunk is handled in its own region task. On Spigot/Paper this collapses
-     * to ordinary main-thread execution; on Folia it is the only correct way to
-     * touch entities that belong to different regions.
-     */
-    private void forEachLoadedChunk(java.util.function.Consumer<Chunk> action) {
-        for (World world : Bukkit.getWorlds()) {
-            Chunk[] loaded;
-            try {
-                loaded = world.getLoadedChunks();
-            } catch (Exception e) {
-                continue;
-            }
-            for (Chunk chunk : loaded) {
-                SchedulerWrapper.runTaskForChunk(chunk, () -> {
-                    if (!chunk.isLoaded()) {
-                        return;
-                    }
-                    try {
-                        action.accept(chunk);
-                    } catch (Exception e) {
-                        if (ConfigManager.isDebugEnabled()) {
-                            LagXpert.getInstance().getLogger().warning(
-                                    "[EmergencyResponseCoordinator] Chunk action failed at " +
-                                            chunkKey(chunk) + ": " + e.getMessage());
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    private static String chunkKey(Chunk chunk) {
-        return chunk.getWorld().getName() + "_" + chunk.getX() + "_" + chunk.getZ();
+        LagXpert.getInstance().getLogger().info("Lifting mob AI freeze.");
+        MobAIOptimizer.getInstance().setFrozen(false);
     }
 
     // ─── Diagnostics accessors ──────────────────────────────────────────
@@ -362,16 +254,15 @@ public class EmergencyResponseCoordinator implements EmergencyController.StateCh
     }
 
     /**
-     * Unregisters the listener and lifts any active freeze so that mobs are not
-     * left permanently frozen if the plugin is disabled mid-emergency.
+     * Unregisters the listener and wakes every mob this plugin stopped, so none is
+     * left frozen in the world after the plugin is gone.
      */
     public void shutdown() {
         if (registered) {
             EmergencyController.getInstance().removeStateChangeListener(this);
             registered = false;
         }
-        if (aiFrozen.get()) {
-            liftAiFreeze(EmergencyController.ServerState.NORMAL);
-        }
+        aiFrozen.set(false);
+        MobAIOptimizer.getInstance().shutdown();
     }
 }

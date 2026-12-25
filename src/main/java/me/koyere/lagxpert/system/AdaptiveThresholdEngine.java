@@ -1,12 +1,15 @@
 package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
+import me.koyere.lagxpert.config.YamlFiles;
 import me.koyere.lagxpert.monitoring.TPSMonitor;
 import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.utils.ServerCompat;
 import org.bukkit.World;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.bukkit.configuration.file.FileConfiguration;
 
 /**
  * Adaptive Threshold Engine — the single authority for "what is the limit right now".
@@ -17,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <ol>
  *   <li><b>Continuous server health</b> — a factor derived from current TPS and
- *       heap usage, so limits tighten smoothly as the server degrades and relax
+ *       memory pressure, so limits tighten smoothly as the server degrades and relax
  *       as it recovers.</li>
  *   <li><b>Discrete emergency state</b> — the {@link EmergencyController}'s
  *       per-state multipliers, which are step changes applied on top.</li>
@@ -71,16 +74,20 @@ public class AdaptiveThresholdEngine {
     private double minimumMultiplier = 0.25;
 
     /** TPS at or above which the server is considered fully healthy. */
-    private double healthyTps = 20.0;
+    private double healthyTps = 19.0;
 
     /** TPS at or below which the TPS component of health bottoms out. */
     private double degradedTps = 10.0;
 
-    /** Heap usage percentage at or below which memory is considered fully healthy. */
-    private double healthyMemoryPercent = 50.0;
+    /** Heap used after garbage collection at or below which memory is considered healthy. */
+    private double healthyMemoryPercent = 80.0;
 
-    /** Heap usage percentage at or above which the memory component bottoms out. */
+    /** Heap used after garbage collection at or above which the memory component bottoms out. */
     private double degradedMemoryPercent = 95.0;
+
+    // Limits are looked up on every spawn and placement; health does not change that fast.
+    private volatile double cachedHealth = 1.0;
+    private volatile long healthExpiresAt = 0;
 
     private AdaptiveThresholdEngine() {
         loadConfig();
@@ -94,16 +101,10 @@ public class AdaptiveThresholdEngine {
     }
 
     public void loadConfig() {
-        java.io.File file = new java.io.File(
-                LagXpert.getInstance().getDataFolder(), "config.yml");
-        if (!file.exists()) {
-            this.enabled = false;
-            return;
-        }
-        org.bukkit.configuration.file.FileConfiguration config =
-                org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file);
+        FileConfiguration config = YamlFiles.load("config.yml");
 
         this.enabled = config.getBoolean("adaptive-thresholds.enabled", true);
+        this.healthExpiresAt = 0;
 
         this.mobSensitivity = clampSensitivity(
                 config.getDouble("adaptive-thresholds.sensitivity.mobs", 1.0));
@@ -117,28 +118,28 @@ public class AdaptiveThresholdEngine {
         this.minimumMultiplier = Math.max(0.05, Math.min(1.0,
                 config.getDouble("adaptive-thresholds.minimum-multiplier", 0.25)));
 
-        this.healthyTps = config.getDouble("adaptive-thresholds.health.healthy-tps", 20.0);
+        this.healthyTps = config.getDouble("adaptive-thresholds.health.healthy-tps", 19.0);
         this.degradedTps = config.getDouble("adaptive-thresholds.health.degraded-tps", 10.0);
         this.healthyMemoryPercent =
-                config.getDouble("adaptive-thresholds.health.healthy-memory-percent", 50.0);
+                config.getDouble("adaptive-thresholds.health.healthy-memory-percent", 80.0);
         this.degradedMemoryPercent =
                 config.getDouble("adaptive-thresholds.health.degraded-memory-percent", 95.0);
 
         // Guard against inverted ranges, which would produce nonsense factors.
         if (this.degradedTps >= this.healthyTps) {
             LagXpert.getInstance().getLogger().warning(
-                    "[AdaptiveThresholdEngine] health.degraded-tps (" + degradedTps +
+                    "health.degraded-tps (" + degradedTps +
                             ") must be lower than health.healthy-tps (" + healthyTps +
-                            "). Falling back to defaults 10.0/20.0.");
+                            "). Using 10.0/19.0.");
             this.degradedTps = 10.0;
-            this.healthyTps = 20.0;
+            this.healthyTps = 19.0;
         }
         if (this.degradedMemoryPercent <= this.healthyMemoryPercent) {
             LagXpert.getInstance().getLogger().warning(
-                    "[AdaptiveThresholdEngine] health.degraded-memory-percent (" + degradedMemoryPercent +
+                    "health.degraded-memory-percent (" + degradedMemoryPercent +
                             ") must be higher than health.healthy-memory-percent (" + healthyMemoryPercent +
-                            "). Falling back to defaults 50.0/95.0.");
-            this.healthyMemoryPercent = 50.0;
+                            "). Using 80.0/95.0.");
+            this.healthyMemoryPercent = 80.0;
             this.degradedMemoryPercent = 95.0;
         }
     }
@@ -152,7 +153,7 @@ public class AdaptiveThresholdEngine {
     }
 
     /**
-     * Computes the continuous server health factor from TPS and heap usage.
+     * Computes the continuous server health factor from TPS and memory pressure.
      *
      * @return a value in [minimumMultiplier, 1.0]; 1.0 means fully healthy.
      */
@@ -160,31 +161,21 @@ public class AdaptiveThresholdEngine {
         if (!enabled) {
             return 1.0;
         }
-
-        double tps = TPSMonitor.getShortTermTPS();
-
-        long maxMem = Runtime.getRuntime().maxMemory();
-        long totalMem = Runtime.getRuntime().totalMemory();
-        long freeMem = Runtime.getRuntime().freeMemory();
-        double memUsage = maxMem > 0 ? ((double) (totalMem - freeMem) / maxMem) * 100.0 : 0.0;
-
-        // A TPS of zero means "not yet measured", not "server frozen". Treating it
-        // as a catastrophic reading would clamp every limit during startup.
-        double tpsFactor = 1.0;
-        if (tps > 0) {
-            tpsFactor = (tps - degradedTps) / (healthyTps - degradedTps);
-            tpsFactor = clamp01(tpsFactor);
+        long now = System.currentTimeMillis();
+        if (now >= healthExpiresAt) {
+            cachedHealth = computeHealthFactor();
+            healthExpiresAt = now + 1000L;
         }
+        return cachedHealth;
+    }
 
-        double memFactor = (degradedMemoryPercent - memUsage)
-                / (degradedMemoryPercent - healthyMemoryPercent);
-        memFactor = clamp01(memFactor);
+    private double computeHealthFactor() {
+        double tpsFactor = clamp01((TPSMonitor.getShortTermTPS() - degradedTps) / (healthyTps - degradedTps));
+        double memFactor = clamp01((degradedMemoryPercent - ServerCompat.getMemoryPressurePercent())
+                / (degradedMemoryPercent - healthyMemoryPercent));
 
-        // The worse of the two dominates. Averaging would let healthy memory mask
-        // a genuinely bad TPS reading, which is the case that actually matters.
-        double combined = Math.min(tpsFactor, memFactor);
-
-        return Math.max(minimumMultiplier, combined);
+        // The worse of the two decides. An average would let healthy memory hide bad TPS.
+        return Math.max(minimumMultiplier, Math.min(tpsFactor, memFactor));
     }
 
     private static double clamp01(double value) {
@@ -314,12 +305,12 @@ public class AdaptiveThresholdEngine {
         Map<String, Object> stats = new ConcurrentHashMap<>();
         stats.put("enabled", enabled);
         stats.put("throttling", isCurrentlyThrottling());
-        stats.put("health_factor", String.format("%.2f", getHealthFactor()));
-        stats.put("minimum_multiplier", String.format("%.2f", minimumMultiplier));
-        stats.put("mob_multiplier", String.format("%.2f", getMobMultiplier()));
-        stats.put("storage_multiplier", String.format("%.2f", getStorageMultiplier()));
-        stats.put("entity_multiplier", String.format("%.2f", getEntityMultiplier()));
-        stats.put("redstone_multiplier", String.format("%.2f", getRedstoneMultiplier()));
+        stats.put("health_factor", String.format(java.util.Locale.ROOT, "%.2f", getHealthFactor()));
+        stats.put("minimum_multiplier", String.format(java.util.Locale.ROOT, "%.2f", minimumMultiplier));
+        stats.put("mob_multiplier", String.format(java.util.Locale.ROOT, "%.2f", getMobMultiplier()));
+        stats.put("storage_multiplier", String.format(java.util.Locale.ROOT, "%.2f", getStorageMultiplier()));
+        stats.put("entity_multiplier", String.format(java.util.Locale.ROOT, "%.2f", getEntityMultiplier()));
+        stats.put("redstone_multiplier", String.format(java.util.Locale.ROOT, "%.2f", getRedstoneMultiplier()));
         return stats;
     }
 }

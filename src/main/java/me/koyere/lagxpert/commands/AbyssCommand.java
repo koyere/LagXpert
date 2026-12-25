@@ -3,41 +3,36 @@ package me.koyere.lagxpert.commands;
 import me.koyere.lagxpert.system.AbyssManager;
 import me.koyere.lagxpert.utils.MessageManager;
 import org.bukkit.command.Command;
-import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabExecutor;
 import org.bukkit.entity.Player;
 
+import java.util.Collections;
+import java.util.List;
+
 /**
- * Command that allows players to recover their recently cleared items
- * from the Abyss system, if the system is enabled and items are within the retention period.
- * Usage: /abyss
- * Permission: lagxpert.abyss
+ * /abyss: gives players back their recently cleared items.
+ * All feedback about the recovery itself comes from {@link AbyssManager}.
  */
-public class AbyssCommand implements CommandExecutor {
+public class AbyssCommand implements TabExecutor {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-
-        // Check if the command sender is a player
-        // Reverted from pattern matching for Java 11 compatibility
         if (!(sender instanceof Player)) {
             sender.sendMessage(MessageManager.getPrefixedMessage("general.players-only"));
             return true;
         }
-        Player player = (Player) sender; // Explicit cast after instanceof check
-
-        // Check if the player has the required permission
-        if (!player.hasPermission("lagxpert.abyss")) {
-            player.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
+        if (!sender.hasPermission("lagxpert.abyss")) {
+            sender.sendMessage(MessageManager.getPrefixedMessage("general.no-permission"));
             return true;
         }
-
-        // No arguments are expected for this command.
-        // Further argument handling can be added here if needed in the future.
-
-        // Attempt to recover items from the player's abyss file
-        // All user feedback messages (success, empty, errors) are handled by AbyssManager.tryRecover()
-        AbyssManager.tryRecover(player);
+        AbyssManager.tryRecover((Player) sender);
         return true;
+    }
+
+    /** No arguments. Without this the client would suggest player names. */
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        return Collections.emptyList();
     }
 }

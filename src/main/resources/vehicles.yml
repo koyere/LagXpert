@@ -1,47 +1,47 @@
-# Vehicle Manager Configuration
-# Optimize and limit vehicles (boats, minecarts) to prevent lag.
+# LagXpert - Minecarts and boats
+# -----------------------------------------------------------------------------
+# Many vehicles in one chunk push each other all the time, which is slow. This file
+# limits how many can be placed and removes empty ones that were left behind.
+# Horses and other animals are not affected.
+# -----------------------------------------------------------------------------
 
 enabled: true
 
-# Limits
-# Maximum vehicles per chunk. Excess vehicles will be prevented on spawn.
+# Vehicles allowed in one chunk. A player or dispenser that tries to place more keeps
+# the item. Use a lower number on crowded servers, or -1 for no limit.
 limits:
   minecarts:
-    per-chunk: 8
-
+    per-chunk: 32
   boats:
-    per-chunk: 5
+    per-chunk: 32
 
-# Cleanup Settings
-# Periodic cleanup of abandoned vehicles.
 cleanup:
-  # Enable automatic removal of abandoned vehicles
+  # Remove empty minecarts and boats that nobody has used for a long time, but only in
+  # chunks that hold many of them. Never removed: vehicles with a passenger, a name or
+  # data of another plugin, moving vehicles, chest boats, and chest, hopper, furnace,
+  # TNT and command minecarts.
   remove-abandoned-vehicles: true
 
-  # Time (seconds) a vehicle must be empty before considered abandoned
-  abandoned-timeout-seconds: 300
+  # This many empty vehicles per chunk are always left alone. 0 removes every abandoned
+  # one, including boats parked at a base.
+  keep-per-chunk: 8
 
-  # Maximum vehicles to remove per cleanup cycle (prevents lag spikes)
+  # Seconds without use before a vehicle counts as abandoned. The time starts again when
+  # the server restarts.
+  abandoned-timeout-seconds: 1800
+
+  # Vehicles removed per cleanup at most.
   max-removals-per-cycle: 50
 
-  # Cleanup task scheduling
-  # Initial delay before first cleanup (ticks, 20 ticks = 1 second)
+  # First cleanup after the start, and time between cleanups, in ticks (20 = 1 second).
   initial-delay-ticks: 600
-  # Interval between cleanup cycles (ticks, 6000 = 5 minutes)
   interval-ticks: 6000
 
-  # Radius (blocks) around players where vehicles are protected from removal
-  # Prevents removing vehicles that players might be actively using
+  # Nothing is removed from a chunk with a player inside it or this many blocks around
+  # it. Maximum 32.
   player-nearby-radius: 16
 
-# Optimizations
-optimization:
-  # If true, vehicles without passengers that are not moving will stop processing physics/collision
-  disable-physics-for-empty: true
-
-  # Prevent collision checks for vehicles in full chunks
-  reduce-collision-checks: true
-
-# World Settings
-disabled-worlds:
-  - "creative_plot_world"
+# Worlds where nothing in this file applies, for example:
+# disabled-worlds:
+#   - "creative"
+disabled-worlds: []

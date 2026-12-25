@@ -1,296 +1,88 @@
-# LagXpert v2.7 - General Configuration
-# Multi-platform support: Folia, Paper, Spigot, Bukkit
-# Bedrock compatibility: Geyser & Floodgate integration
-# Smart optimization: Intelligent mob management
+# LagXpert - Main configuration
+# -----------------------------------------------------------------------------
+# QUICK START
+#   1. The defaults suit most servers. You do not have to change anything.
+#   2. /lagxpert profile   sets all limits at once: relaxed, balanced, aggressive...
+#   3. /lagxpert diagnose  shows what causes lag, where, and what to do about it.
+#   4. /lagxpert gui       changes the most important settings in a menu.
 #
-# This is the main configuration file for LagXpert.
-# Use this file to enable or disable core functionalities and set global options.
+# After editing a file: /lagxpert reload. A mistake in a file is reported in the
+# console with its line number, and the defaults are used until you fix it.
+#
+# WHERE IS WHAT
+#   mobs.yml            mob limit, removal of surplus mobs, mob AI
+#   storage.yml         limits for hoppers, chests, pistons, TNT...
+#   redstone.yml        redstone clocks
+#   itemcleaner.yml     dropped items, /abyss
+#   entitycleanup.yml   broken and abandoned entities
+#   vehicles.yml        minecarts and boats
+#   chunks.yml          unloading and preloading chunks
+#   explosions.yml, abilities.yml, console-filter.yml
+#   monitoring.yml      when to warn about TPS, memory and freezes
+#   emergency-controller.yml   automatic relief while the server is overloaded
+#   alerts.yml, messages.yml   what players and staff are told
+#   config/worlds/      different limits per world
+# -----------------------------------------------------------------------------
 
-# Configuration version (DO NOT MODIFY)
-config-version: "2.7"
+# Used to update your files after a plugin update. Do not change.
+config-version: "2.8"
 
-# Modules Activation
-# Activate or deactivate main plugin functionalities.
-# If a module is set to false, its specific listeners, tasks, and configurations
-# in other files (e.g., mobs.yml, redstone.yml, itemcleaner.yml)
-# will generally be disabled or ignored.
+# Switch whole functions on or off.
 modules:
-  # Enables mob limiting features.
-  # Checks against limits defined in 'mobs.yml'.
-  mobs: true
+  mobs: true               # Stop new mobs in chunks that are full
+  auto-mob-removal: true   # Remove mobs above the limit (named, tamed... stay)
+  storage: true            # Limit hoppers, chests, pistons... per chunk
+  redstone: true           # Deal with redstone clocks that run too fast
+  item-cleaner: true       # Remove dropped items on a timer
+  entity-cleanup: true     # Remove broken and abandoned entities
+  chunk-management: true   # Unload unused chunks, preload ahead of players
+  auto-chunk-scan: true    # Look for overloaded chunks and tell staff nearby
+  monitoring: true         # Measure TPS and memory. Automatic relief needs it
+  alerts: true             # Tell players why something was refused
 
-  # Enables storage block limiting features (e.g., hoppers, chests).
-  # Checks against limits defined in 'storage.yml'.
-  storage: true
+# Use the files in config/worlds/ to give worlds their own limits.
+per-world-settings:
+  enabled: false
 
-  # Enables redstone control features (e.g., limiting persistently active redstone).
-  # Uses settings from 'redstone.yml'.
-  # Now includes advanced circuit tracking and intelligent shutdown procedures.
-  redstone: true
-
-  # Enables the alert system for players and console.
-  # Alert messages and specific alert toggles are in 'alerts.yml'.
-  # Note: Individual alert messages can also be disabled in 'alerts.yml'.
-  alerts: true
-
-  # Enables the automatic periodic scanning of loaded chunks for over-limit elements.
-  # Scan interval and other task-specific settings are in 'task.yml'.
-  # Now uses performance cache system for improved efficiency.
-  auto-chunk-scan: true
-
-  # Enables the automatic item cleaner task and the associated Abyss item recovery system.
-  # Detailed settings for cleaning interval, worlds, excluded items, and Abyss
-  # are in 'itemcleaner.yml'.
-  item-cleaner: true
-
-  # Enables the automatic entity cleanup system for removing problematic entities.
-  # Includes cleanup of invalid entities, duplicates, abandoned vehicles, and more.
-  # Detailed settings for cleanup targets, exclusions, and performance options
-  # are in 'entitycleanup.yml'.
-  entity-cleanup: true
-
-  # Enables the TPS monitoring and performance tracking system.
-  # Provides real-time TPS calculation, memory usage tracking, chunk statistics,
-  # lag spike detection, and performance analytics with automatic alerts.
-  # Detailed settings for monitoring thresholds, alerts, and analytics
-  # are in 'monitoring.yml'.
-  monitoring: true
-
-  # Enables the smart chunk management system for optimized chunk loading/unloading.
-  # Provides intelligent chunk activity tracking, automatic unloading of inactive chunks,
-  # directional preloading based on player movement, and comprehensive chunk analytics.
-  # Detailed settings for unloading thresholds, preloading behavior, and activity tracking
-  # are in 'chunks.yml'.
-  chunk-management: true
-
-  # NEW v2.2: Enables intelligent mob management with automatic removal of excess mobs.
-  # Protects named, tamed, equipped, and plugin-created entities while optimizing performance.
-  # Smart removal prioritizes less important mobs and maintains server performance.
-  auto-mob-removal: true
-
-  # NEW v2.2: Enables multi-platform compatibility detection and optimization.
-  # Automatically detects Folia, Paper, Spigot, or Bukkit and uses appropriate scheduling.
-  # Provides optimal performance across all server platforms.
-  platform-detection: true
-
-  # NEW v2.2: Enables Bedrock Edition player compatibility features.
-  # Integrates with Geyser and Floodgate for cross-platform player support.
-  # Optimizes GUIs and features for Bedrock players.
-  bedrock-compatibility: true
-
-  # NEW v2.7: Enables the Emergency Controller state machine.
-  # Automatically adjusts server limits based on real-time TPS/memory metrics.
-  # Provides graduated responses: NORMAL → WARNING → CRITICAL → EMERGENCY.
-  # Detailed settings are in 'emergency-controller.yml'.
-  emergency-controller: true
-
-# Debug Mode
-# If true, LagXpert will output additional information to the server console,
-# which can be helpful for diagnosing issues or understanding plugin behavior.
-# It's recommended to keep this false during normal operation.
-# When enabled, shows detailed cache statistics, async processing info, and circuit tracking data.
-debug: false
-
-# Performance Settings (Phase 1 Optimizations)
-# These settings control the new performance optimization features introduced in Phase 1.
-performance:
-  # Cache system settings (applied globally)
-  cache:
-    # Enable/disable the chunk data cache system
-    # The cache significantly improves performance by avoiding repeated chunk scans
-    enabled: true
-
-    # Maximum cache entries before automatic cleanup
-    # Higher values use more memory but provide better performance
-    max-entries: 1000
-
-    # Cache expiry time in seconds
-    # Shorter times ensure data freshness, longer times improve performance
-    expiry-seconds: 30
-
-  # Asynchronous processing settings
-  async:
-    # Enable/disable async chunk analysis
-    # Async processing prevents server lag during heavy chunk scanning operations
-    enabled: true
-
-    # Maximum number of chunks to analyze simultaneously
-    # Higher values process faster but use more system resources
-    max-concurrent-chunks: 10
-
-    # Timeout for async operations in seconds
-    operation-timeout-seconds: 30
-
-  # Advanced redstone control settings
-  redstone:
-    # Enable/disable advanced circuit tracking
-    # Provides intelligent detection of clock circuits and frequency analysis
-    advanced-tracking: true
-
-    # Enable/disable player notifications before redstone shutdown
-    # Gives players warning before their redstone circuits are cut
-    player-notifications: true
-
-    # Grace period in seconds before cutting redstone after notification
-    grace-period-seconds: 3
-
-# Removed 'permissions.bypass-enabled' as it was not implemented.
-# Bypass functionality is handled by individual Bukkit permissions (e.g., lagxpert.bypass.mobs).
-
-# Action Logger Settings (v2.7+)
-# Records every corrective action the plugin takes for audit and diagnostics.
-action-logger:
-  # Maximum entries in the circular buffer before oldest are dropped
-  max-entries: 10000
-
-# Adaptive Thresholds (v2.7+)
-# Dynamically adjusts limits based on real-time server health.
-# When TPS drops or memory usage rises, limits are proportionally reduced;
-# when the server recovers, they return to the values configured elsewhere.
-#
-# Limits are only ever scaled DOWN. The numbers you set in mobs.yml,
-# storage.yml and redstone.yml are always treated as the ceiling.
-#
-# This works together with emergency-controller.yml: the continuous health
-# scaling below and the emergency state's step changes are both computed, and
-# whichever is more restrictive wins. They are never multiplied together.
-#
-# Per-player limits granted through 'lagxpert.limits.*' permissions are
-# deliberately exempt and are always honored verbatim.
+# Lowers the limits step by step while the server is slow, and raises them again
+# afterwards. Existing blocks are never removed because of this.
 adaptive-thresholds:
-  # Master toggle for adaptive thresholds
   enabled: true
 
-  # Sensitivity per limit category (0.0 = never adjust, 1.0 = track health fully)
-  # Lower sensitivity = limits change less aggressively when the server is stressed
-  sensitivity:
-    mobs: 1.0       # Mobs are fully sensitive to server health
-    storage: 0.7    # Storage blocks less sensitive (don't disrupt player builds)
-    entities: 1.0   # Entity cleanup thresholds fully sensitive
-    redstone: 1.0   # Redstone circuit tolerance fully sensitive
-
-  # Hard floor for any computed multiplier. Guarantees a degraded server can
-  # never reduce a limit below this fraction of its configured value, so limits
-  # can never collapse to something unplayable.
+  # Limits never drop below this share of your settings (0.25 = a quarter).
   minimum-multiplier: 0.25
 
-  # Defines what "healthy" and "degraded" mean for the health calculation.
-  # The health factor is the WORSE of the TPS component and the memory
-  # component, so good memory cannot mask a bad TPS reading.
+  # From when on the server counts as slow, and when limits are lowest.
+  # Memory is what is still in use after a garbage collection, in percent.
   health:
-    # TPS at or above this = fully healthy (factor 1.0)
-    healthy-tps: 20.0
-    # TPS at or below this = fully degraded (factor bottoms out)
+    healthy-tps: 19.0
     degraded-tps: 10.0
-    # Heap usage % at or below this = fully healthy
-    healthy-memory-percent: 50.0
-    # Heap usage % at or above this = fully degraded
+    healthy-memory-percent: 80.0
     degraded-memory-percent: 95.0
 
-# Performance History (v2.7+)
-# Collects periodic snapshots for trend analysis and peak prediction.
-# Data is persisted to performance-history.dat and survives restarts.
+  # How strongly each kind of limit reacts. 0.0 = never changes, 1.0 = fully.
+  sensitivity:
+    mobs: 1.0
+    storage: 0.7
+    entities: 1.0
+    redstone: 1.0
+
+# Records TPS and entity numbers to find the slowest hours of the day.
 performance-history:
-  # Enable periodic snapshot collection
   enabled: true
-
-  # Interval between snapshots (seconds, 300 = 5 minutes).
-  # Minimum enforced value is 60 seconds.
   snapshot-interval-seconds: 300
-
-  # Maximum days of history to keep (older snapshots are discarded).
-  # Memory use scales with this: roughly 288 snapshots per day at the
-  # default 5 minute interval.
   max-history-days: 7
 
-# NEW v2.2: Platform Detection & Multi-Platform Support
-# Automatically detects and optimizes for different server platforms
-platform-detection:
-  # Enable automatic platform detection (Folia, Paper, Spigot, Bukkit)
-  auto-detect: true
-  
-  # Force use of Bukkit scheduler even on Folia (not recommended)
-  force-bukkit-scheduler: false
-  
-  # Show detailed platform information in console
-  debug-platform-info: false
-  
-  # Folia-specific optimizations
-  folia:
-    # Use region-based scheduler for better performance on Folia
-    use-region-scheduler: true
-    # Use async scheduler for background tasks
-    use-async-scheduler: true
-    # Optimize chunk operations for region-based processing
-    optimize-chunk-operations: true
+# How many past actions /lagxpert status and the daily report can look back on.
+action-logger:
+  max-entries: 10000
 
-# NEW v2.2: Bedrock Edition Compatibility
-# Cross-platform support for Java and Bedrock players
-bedrock-compatibility:
-  # Enable Bedrock player detection and optimization
-  enabled: true
-  
-  # Automatically detect Bedrock players using Geyser/Floodgate
-  auto-detect-players: true
-  
-  # Cache player platform type for performance
-  cache-player-platform: true
-  
-  # GUI optimizations for Bedrock players
-  gui:
-    # Enable Bedrock-specific GUI optimizations
-    optimize-for-bedrock: true
-    # Maximum inventory size for Bedrock players (safer)
-    max-inventory-size: 36
-    # Simplify item data that may cause issues on Bedrock
-    simplify-item-data: true
-    # Fallback to chat commands if GUI fails
-    fallback-to-chat: true
-    # Use Bedrock-safe materials in GUIs
-    bedrock-safe-materials: true
-  
-  # Integration with Bedrock compatibility plugins
-  integrations:
-    # Enable Geyser integration
-    geyser: true
-    # Enable Floodgate integration
-    floodgate: true
-    # Automatically detect and integrate with available plugins
-    auto-detect-plugins: true
+# Remembers chunk contents for a short time instead of counting again.
+performance:
+  cache:
+    enabled: true
+    max-entries: 1000
+    expiry-seconds: 30
 
-# NEW v2.2: Smart Mob Management
-# Intelligent mob removal system with comprehensive protection
-smart-mob-management:
-  # Enable smart mob management system
-  enabled: true
-  
-  # Performance settings to prevent lag
-  performance:
-    # Maximum chunks to process per server tick (prevents lag spikes)
-    max-chunks-per-tick: 5
-    # Maximum mobs to remove per chunk per tick (gradual removal)
-    max-removals-per-chunk-per-tick: 10
-    # Cooldown between processing the same chunk (seconds)
-    chunk-cooldown-seconds: 30
-  
-  # Entity removal priority system (lower number = removed first)
-  priority:
-    # Farm animals (cows, pigs, chickens, sheep)
-    farm-animals: 1
-    # Common hostile mobs (zombies, skeletons, spiders)
-    hostile-mobs: 2
-    # Neutral mobs (endermen, wolves)
-    neutral-mobs: 3
-    # Valuable entities (villagers, horses)
-    valuable-entities: 5
-    # Boss entities (never remove these)
-    boss-entities: 10
-  
-  # Debug settings for troubleshooting
-  debug:
-    # Log which mobs are removed and why
-    log-removals: false
-    # Log which mobs are protected and why
-    log-protections: false
-    # Log performance statistics
-    log-performance: false
+# Write more details to the console. Only useful when reporting a problem.
+debug: false

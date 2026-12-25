@@ -1,150 +1,247 @@
 package me.koyere.lagxpert.system;
 
-import me.koyere.lagxpert.LagXpert;
-import org.bukkit.Chunk;
+import me.koyere.lagxpert.config.YamlFiles;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
+import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
-// import org.bukkit.block.Bloc; // Typo fix
+import org.bukkit.block.Block;
 import org.bukkit.configuration.file.FileConfiguration;
-import org.bukkit.configuration.file.YamlConfiguration;
-import org.bukkit.entity.*;
+import org.bukkit.entity.Creeper;
+import org.bukkit.entity.EnderCrystal;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Fireball;
+import org.bukkit.entity.TNTPrimed;
+import org.bukkit.entity.Wither;
+import org.bukkit.entity.WitherSkull;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.ExplosionPrimeEvent;
-import org.bukkit.event.block.BlockExplodeEvent;
 
-import java.io.File;
-import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Optimizes explosions by limiting radius, preventing massive chain reactions,
- * and controlling block drops.
+ * Keeps very large blasts from freezing the server. It only ever weakens an
+ * explosion; anything within the configured limits behaves as in vanilla.
  */
 public class ExplosionController implements Listener {
 
-    private boolean enabled;
-    private boolean preventChainReaction;
-    private int maxPrimedTntPerChunk;
-    private boolean disableExplosionDrops;
-    private double dropChance;
-    private Set<String> disabledWorlds;
+    /** Primed TNT of a chunk is counted at most this often, however many explode. */
+    private static final long RECOUNT_NANOS = 250_000_000L;
+    private static final long FORGET_NANOS = 5_000_000_000L;
+    private static final int PRUNE_AT = 256;
 
-    // Radius limits
-    private double maxTntRadius;
-    private double maxCreeperRadius;
-    private double maxCrystalRadius;
-    private double maxWitherRadius;
-    private double maxOtherRadius;
+    private volatile boolean enabled;
+    private volatile boolean preventChainReaction;
+    private volatile int maxPrimedTntPerChunk;
+    private volatile float maxYield;
+    private volatile Set<String> disabledWorlds = Collections.emptySet();
+
+    private volatile float maxTntRadius;
+    private volatile float maxCreeperRadius;
+    private volatile float maxCrystalRadius;
+    private volatile float maxFireballRadius;
+    private volatile float maxWitherRadius;
+    private volatile float maxOtherRadius;
+
+    /** World to chunk key to count. A chunk's entry is only used by the thread that owns it. */
+    private final Map<UUID, Map<Long, TntCount>> tntCounts = new ConcurrentHashMap<>();
+
+    private final Summary capped = new Summary(ActionLogger.ActionType.EXPLOSION_LIMITED);
+    private final Summary chainsStopped = new Summary(ActionLogger.ActionType.EXPLOSION_LIMITED);
+    private final Summary fizzled = new Summary(ActionLogger.ActionType.EXPLOSION_BLOCKED);
 
     public ExplosionController() {
         reloadConfig();
     }
 
-    public void reloadConfig() {
-        File file = new File(LagXpert.getInstance().getDataFolder(), "explosions.yml");
-        if (!file.exists()) {
-            // Never fail silently: a missing file used to leave this subsystem
-            // permanently disabled with no indication anywhere.
-            LagXpert.getInstance().getLogger().warning(
-                    "[ExplosionController] explosions.yml not found. This module will stay disabled. " +
-                            "Restart the server to regenerate it.");
-            return;
+    public synchronized void reloadConfig() {
+        FileConfiguration config = YamlFiles.load("explosions.yml");
+
+        preventChainReaction = config.getBoolean("settings.prevent-chain-reaction", true);
+        maxPrimedTntPerChunk = Math.max(1, config.getInt("settings.max-primed-tnt-per-chunk", 400));
+        maxYield = config.getBoolean("settings.disable-explosion-drops", false) ? 0.0f
+                : (float) Math.max(0.0, Math.min(1.0, config.getDouble("settings.drop-chance", 1.0)));
+
+        maxTntRadius = radius(config, "tnt", 8.0);
+        maxCreeperRadius = radius(config, "creeper", 6.0);
+        maxCrystalRadius = radius(config, "crystal", 8.0);
+        maxFireballRadius = radius(config, "fireball", 8.0);
+        maxWitherRadius = radius(config, "wither", 10.0);
+        maxOtherRadius = radius(config, "other", 12.0);
+
+        Set<String> worlds = new HashSet<>();
+        for (String world : config.getStringList("disabled-worlds")) {
+            worlds.add(world.toLowerCase(Locale.ROOT));
         }
-        FileConfiguration config = YamlConfiguration.loadConfiguration(file);
-
-        this.enabled = config.getBoolean("enabled", true);
-        this.preventChainReaction = config.getBoolean("settings.prevent-chain-reaction", true);
-        this.maxPrimedTntPerChunk = config.getInt("settings.max-primed-tnt-per-chunk", 20);
-        this.disableExplosionDrops = config.getBoolean("settings.disable-explosion-drops", false);
-        this.dropChance = config.getDouble("settings.drop-chance", 0.3);
-
-        this.disabledWorlds = new HashSet<>();
-        List<String> worlds = config.getStringList("disabled-worlds");
-        for (String w : worlds) {
-            this.disabledWorlds.add(w.toLowerCase());
-        }
-
-        this.maxTntRadius = config.getDouble("radius-limits.tnt", 4.0);
-        this.maxCreeperRadius = config.getDouble("radius-limits.creeper", 3.0);
-        this.maxCrystalRadius = config.getDouble("radius-limits.crystal", 6.0);
-        this.maxWitherRadius = config.getDouble("radius-limits.wither", 7.0);
-        this.maxOtherRadius = config.getDouble("radius-limits.other", 4.0);
+        disabledWorlds = worlds;
+        enabled = config.getBoolean("enabled", true);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST)
+    private static float radius(FileConfiguration config, String key, double fallback) {
+        return (float) Math.max(0.0, config.getDouble("radius-limits." + key, fallback));
+    }
+
+    // ─── Before the blast ───────────────────────────────────────────────
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onExplosionPrime(ExplosionPrimeEvent event) {
-        if (!enabled || isDisabledWorld(event.getEntity().getWorld()))
-            return;
-
         Entity entity = event.getEntity();
-        double radius = event.getRadius();
-        double maxRadius = maxOtherRadius;
-
-        if (entity instanceof TNTPrimed) {
-            maxRadius = maxTntRadius;
-        } else if (entity instanceof Creeper) {
-            maxRadius = maxCreeperRadius;
-        } else if (entity instanceof EnderCrystal) {
-            maxRadius = maxCrystalRadius;
-        } else if (entity instanceof Wither || entity instanceof WitherSkull) {
-            maxRadius = maxWitherRadius;
-        }
-
-        if (radius > maxRadius) {
-            event.setRadius((float) maxRadius);
-            ActionLogger.getInstance().log(
-                    ActionLogger.ActionType.EXPLOSION_LIMITED,
-                    entity.getWorld().getName(),
-                    null,
-                    entity.getType().name() + " radius capped: " + String.format("%.1f", radius) + " → " + String.format("%.1f", maxRadius),
-                    0, "auto", true, 0);
-        }
-    }
-
-    @EventHandler(priority = EventPriority.NORMAL)
-    public void onEntityExplode(EntityExplodeEvent event) {
-        if (!enabled || isDisabledWorld(event.getEntity().getWorld()))
+        if (!isActiveIn(entity.getWorld())) {
             return;
-
-        // Handle drops
-        if (disableExplosionDrops) {
-            event.setYield(0.0f);
-        } else if (dropChance < 1.0) {
-            event.setYield((float) dropChance);
         }
 
-        // Prevent chain reactions
-        if (preventChainReaction && event.getEntity() instanceof TNTPrimed) {
-            Chunk chunk = event.getLocation().getChunk();
-            long tntCount = Arrays.stream(chunk.getEntities())
-                    .filter(e -> e instanceof TNTPrimed)
-                    .count();
-
-            if (tntCount > maxPrimedTntPerChunk) {
-                event.setCancelled(true); // Don't explode if too many are already primed
-                // Ideally we remove it, but cancelling safe-guards against calculations
+        if (preventChainReaction && entity instanceof TNTPrimed) {
+            TntCount tnt = primedTnt(entity.getLocation());
+            // Far over the limit the blast itself would freeze the server: the excess burns out.
+            if (tnt.count > maxPrimedTntPerChunk * 2L) {
+                tnt.count--;
+                event.setCancelled(true);
+                fizzled.add(entity.getLocation(), "Primed TNT burned out without exploding");
+                return;
             }
         }
-    }
 
-    // Also handle block explosions (like beds in nether)
-    @EventHandler(priority = EventPriority.NORMAL)
-    public void onBlockExplode(BlockExplodeEvent event) {
-        if (!enabled || isDisabledWorld(event.getBlock().getWorld()))
-            return;
-
-        if (disableExplosionDrops) {
-            event.setYield(0.0f);
-        } else if (dropChance < 1.0) {
-            event.setYield((float) dropChance);
+        float limit = limitFor(entity);
+        if (event.getRadius() > limit) {
+            event.setRadius(limit);
+            capped.add(entity.getLocation(), "Explosions reduced to the configured radius");
         }
     }
 
-    private boolean isDisabledWorld(World world) {
-        return disabledWorlds.contains(world.getName().toLowerCase());
+    private float limitFor(Entity entity) {
+        if (entity instanceof TNTPrimed) {
+            return maxTntRadius;
+        }
+        if (entity instanceof Creeper) {
+            // A charged creeper explodes with twice the radius.
+            return ((Creeper) entity).isPowered() ? maxCreeperRadius * 2 : maxCreeperRadius;
+        }
+        if (entity instanceof EnderCrystal) {
+            return maxCrystalRadius;
+        }
+        if (entity instanceof Wither || entity instanceof WitherSkull) {
+            return maxWitherRadius;
+        }
+        return entity instanceof Fireball ? maxFireballRadius : maxOtherRadius;
+    }
+
+    // ─── Block damage ───────────────────────────────────────────────────
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent event) {
+        if (isActiveIn(event.getLocation().getWorld())) {
+            if (event.getYield() > maxYield) {
+                event.setYield(maxYield);
+            }
+            stopChain(event.getLocation(), event.blockList());
+        }
+    }
+
+    /** Beds, respawn anchors and explosions created by plugins. */
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
+        if (isActiveIn(event.getBlock().getWorld())) {
+            if (event.getYield() > maxYield) {
+                event.setYield(maxYield);
+            }
+            stopChain(event.getBlock().getLocation(), event.blockList());
+        }
+    }
+
+    /**
+     * While a chunk holds too much primed TNT, explosions leave TNT blocks intact
+     * instead of igniting them. Nothing is lost: the blocks can be lit again later.
+     */
+    private void stopChain(Location location, List<Block> blocks) {
+        if (!preventChainReaction || blocks.isEmpty()
+                || primedTnt(location).count <= maxPrimedTntPerChunk) {
+            return;
+        }
+        if (blocks.removeIf(block -> block.getType() == Material.TNT)) {
+            chainsStopped.add(location, "Explosions kept from igniting more TNT");
+        }
+    }
+
+    // ─── Counting ───────────────────────────────────────────────────────
+
+    private static final class TntCount {
+        private int count;
+        private volatile long countedAt;
+    }
+
+    /** Must run on the thread that owns the location. */
+    private TntCount primedTnt(Location location) {
+        World world = location.getWorld();
+        int chunkX = location.getBlockX() >> 4;
+        int chunkZ = location.getBlockZ() >> 4;
+        Map<Long, TntCount> chunks = tntCounts.computeIfAbsent(world.getUID(), id -> new ConcurrentHashMap<>());
+        long now = System.nanoTime();
+
+        TntCount known = chunks.get(key(chunkX, chunkZ));
+        if (known != null && now - known.countedAt < RECOUNT_NANOS) {
+            return known;
+        }
+        if (known == null) {
+            if (chunks.size() >= PRUNE_AT) {
+                chunks.values().removeIf(old -> now - old.countedAt > FORGET_NANOS);
+            }
+            known = new TntCount();
+        }
+        int count = 0;
+        if (world.isChunkLoaded(chunkX, chunkZ)) {
+            for (Entity entity : world.getChunkAt(chunkX, chunkZ).getEntities()) {
+                if (entity instanceof TNTPrimed) {
+                    count++;
+                }
+            }
+        }
+        known.count = count;
+        known.countedAt = now;
+        chunks.put(key(chunkX, chunkZ), known);
+        return known;
+    }
+
+    private static long key(int chunkX, int chunkZ) {
+        return (long) chunkX << 32 | chunkZ & 0xFFFFFFFFL;
+    }
+
+    /** Counts events and writes them as one action log entry instead of one each. */
+    private static final class Summary {
+        private static final long COLLECT_TICKS = 100L;
+
+        private final ActionLogger.ActionType type;
+        private final AtomicInteger pending = new AtomicInteger();
+
+        Summary(ActionLogger.ActionType type) {
+            this.type = type;
+        }
+
+        void add(Location location, String what) {
+            if (pending.getAndIncrement() > 0) {
+                return; // Already waiting to be written.
+            }
+            String world = location.getWorld().getName();
+            String chunk = world + "_" + (location.getBlockX() >> 4) + "_" + (location.getBlockZ() >> 4);
+            SchedulerWrapper.runTaskLater(() -> {
+                int count = pending.getAndSet(0);
+                ActionLogger.getInstance().log(type, world, chunk, what + ": " + count, count, "auto", true, 0);
+            }, COLLECT_TICKS);
+        }
+    }
+
+    private boolean isActiveIn(World world) {
+        return enabled && !disabledWorlds.contains(world.getName().toLowerCase(Locale.ROOT));
     }
 }

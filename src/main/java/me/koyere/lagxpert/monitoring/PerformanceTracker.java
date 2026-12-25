@@ -1,74 +1,74 @@
 package me.koyere.lagxpert.monitoring;
 
 import me.koyere.lagxpert.LagXpert;
+import me.koyere.lagxpert.system.ActionLogger;
 import me.koyere.lagxpert.system.AlertPipeline;
+import me.koyere.lagxpert.system.EmergencyController;
 import me.koyere.lagxpert.utils.ConfigManager;
 import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
+import me.koyere.lagxpert.utils.ServerCompat;
 import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
-import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.scheduler.BukkitTask;
 
-import java.lang.management.ManagementFactory;
-import java.lang.management.MemoryMXBean;
-import java.lang.management.MemoryUsage;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Comprehensive performance tracking system that monitors memory usage,
- * chunk statistics, and coordinates with TPS monitoring to provide
- * complete server performance analysis and alerting.
+ * Watches memory and chunks, keeps the recent history shown by /tps, and turns
+ * bad readings into alerts and a daily summary.
  */
-public class PerformanceTracker extends BukkitRunnable {
+public final class PerformanceTracker implements Listener, Runnable {
+
+    private static final int CHUNK_ALERT_COOLDOWN_SECONDS = 300;
 
     private static PerformanceTracker instance;
 
-    // Memory tracking
-    private final MemoryMXBean memoryBean = ManagementFactory.getMemoryMXBean();
-    private volatile double currentMemoryUsage = 0.0;
-    private volatile double maxMemoryUsage = 0.0;
-    private volatile long totalMemory = 0L;
-    private volatile long usedMemory = 0L;
-    private volatile long freeMemory = 0L;
+    /** Shared by all instances so that a reload does not erase it. */
+    private static final Deque<PerformanceSnapshot> HISTORY = new ArrayDeque<>();
 
-    // Chunk tracking
-    private final AtomicLong totalChunksLoaded = new AtomicLong(0);
-    private final AtomicLong chunksLoadedThisMinute = new AtomicLong(0);
-    private final AtomicLong chunksUnloadedThisMinute = new AtomicLong(0);
-    private final Queue<Long> chunkLoadHistory = new ArrayDeque<>();
+    private BukkitTask task;
 
-    // Performance history for analytics
-    private final List<PerformanceSnapshot> performanceHistory = Collections.synchronizedList(new ArrayList<>());
-    private volatile long lastSnapshotTime = 0L;
+    private volatile double currentMemoryUsage;
+    private volatile double maxMemoryUsage;
+    private volatile long totalChunksLoaded;
 
-    // Alert cooldown tracking
-    private final Map<String, Long> alertCooldowns = new ConcurrentHashMap<>();
+    private final LongAdder chunksLoadedSinceRun = new LongAdder();
+    private volatile int chunksPerMinute;
+    /** Time and number of chunk loads of each run within the last minute. */
+    private final Deque<long[]> recentLoads = new ArrayDeque<>();
 
-    // Lag spike auto-mute: stops alerting after N consecutive alerts without TPS recovery
-    private volatile int consecutiveLagSpikeAlerts = 0;
-    private volatile boolean lagSpikeAlertsMuted = false;
+    private long lastSnapshotTime;
 
-    // Performance thresholds and state tracking
-    private volatile PerformanceState lastTPSState = PerformanceState.GOOD;
-    private volatile PerformanceState lastMemoryState = PerformanceState.GOOD;
+    private final Map<String, Long> lastAlertAt = new ConcurrentHashMap<>();
+    private PerformanceState reportedTps = PerformanceState.GOOD;
+    private PerformanceState reportedMemory = PerformanceState.GOOD;
+    private int lagSpikeAlertsInARow;
 
-    /**
-     * Enumeration of performance states for tracking alerts.
-     */
+    private LocalDate lastReportDay;
+
     public enum PerformanceState {
         GOOD, WARNING, CRITICAL
     }
 
-    /**
-     * Data class for storing performance snapshots.
-     */
+    /** Readings at one point in time. */
     public static class PerformanceSnapshot {
         private final long timestamp;
         private final double tps;
@@ -76,7 +76,8 @@ public class PerformanceTracker extends BukkitRunnable {
         private final long chunksLoaded;
         private final double averageTickTime;
 
-        public PerformanceSnapshot(long timestamp, double tps, double memoryUsage, long chunksLoaded, double averageTickTime) {
+        public PerformanceSnapshot(long timestamp, double tps, double memoryUsage,
+                                   long chunksLoaded, double averageTickTime) {
             this.timestamp = timestamp;
             this.tps = tps;
             this.memoryUsage = memoryUsage;
@@ -91,573 +92,334 @@ public class PerformanceTracker extends BukkitRunnable {
         public double getAverageTickTime() { return averageTickTime; }
     }
 
-    /**
-     * Private constructor for singleton pattern.
-     */
     private PerformanceTracker() {
-        updateChunkCount();
+        // The report is due the next time the configured hour is reached, not at startup.
+        lastReportDay = isReportHourReached() ? LocalDate.now() : LocalDate.now().minusDays(1);
     }
 
-    /**
-     * Gets or creates the singleton instance.
-     */
-    public static PerformanceTracker getInstance() {
+    public static synchronized PerformanceTracker getInstance() {
         if (instance == null) {
             instance = new PerformanceTracker();
         }
         return instance;
     }
 
-    /**
-     * Starts the performance tracking system.
-     */
-    public static void startTracking() {
-        if (instance != null && !instance.isCancelled()) {
-            instance.cancel();
+    public static synchronized void startTracking() {
+        stopTracking();
+        PerformanceTracker tracker = getInstance();
+        if (ConfigManager.isChunkMonitoringEnabled() && ConfigManager.isChunkLoadingRateMonitoring()) {
+            Bukkit.getPluginManager().registerEvents(tracker, LagXpert.getInstance());
         }
-
-        instance = new PerformanceTracker();
-        int updateInterval = ConfigManager.getMemoryUpdateIntervalSeconds() * 20; // Convert to ticks
-        instance.runTaskTimer(LagXpert.getInstance(), 20L, updateInterval);
-
-        if (ConfigManager.isDebugEnabled()) {
-            LagXpert.getInstance().getLogger().info("[PerformanceTracker] Performance tracking started with update interval: " + updateInterval + " ticks");
-        }
+        long interval = Math.max(20L, ConfigManager.getMemoryUpdateIntervalSeconds() * 20L);
+        tracker.task = SchedulerWrapper.runTaskTimer(tracker, 20L, interval);
     }
 
-    /**
-     * Stops the performance tracking system.
-     */
-    public static void stopTracking() {
+    public static synchronized void stopTracking() {
         if (instance != null) {
-            instance.cancel();
+            HandlerList.unregisterAll(instance);
+            if (instance.task != null) {
+                instance.task.cancel();
+            }
             instance = null;
         }
     }
 
-    @Override
-    public void run() {
-        // Update memory statistics
-        updateMemoryStatistics();
-
-        // Update chunk statistics
-        updateChunkStatistics();
-
-        // Check for performance alerts
-        checkPerformanceAlerts();
-
-        // Create performance snapshot if enabled
-        createPerformanceSnapshot();
-
-        // Log performance details if enabled
-        if (ConfigManager.shouldLogMemoryDetails()) {
-            LagXpert.getInstance().getLogger().info(String.format(
-                    "[PerformanceTracker] Memory: %.2f%% (%.2f/%.2f GB), Chunks: %d, TPS: %.2f",
-                    currentMemoryUsage, usedMemory / 1024.0 / 1024.0 / 1024.0,
-                    totalMemory / 1024.0 / 1024.0 / 1024.0, totalChunksLoaded.get(), TPSMonitor.getCurrentTPS()
-            ));
-        }
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onChunkLoad(ChunkLoadEvent event) {
+        chunksLoadedSinceRun.increment();
     }
 
-    /**
-     * Updates memory usage statistics.
-     */
-    private void updateMemoryStatistics() {
+    @Override
+    public void run() {
+        long now = System.currentTimeMillis();
+        updateMemory();
+        updateChunks(now);
+        if (ConfigManager.isMonitoringAlertsEnabled()) {
+            checkTps();
+            checkMemory();
+            checkChunks();
+        }
+        takeSnapshot(now);
+        sendDailyReport();
+    }
+
+    private void updateMemory() {
         if (!ConfigManager.isMemoryMonitoringEnabled()) {
             return;
         }
-
-        try {
-            MemoryUsage heapMemory = memoryBean.getHeapMemoryUsage();
-            usedMemory = heapMemory.getUsed();
-            totalMemory = heapMemory.getMax();
-            freeMemory = totalMemory - usedMemory;
-
-            currentMemoryUsage = totalMemory > 0 ? (double) usedMemory / totalMemory * 100.0 : 0.0;
-
-            if (currentMemoryUsage > maxMemoryUsage) {
-                maxMemoryUsage = currentMemoryUsage;
-            }
-
-        } catch (Exception e) {
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().warning("[PerformanceTracker] Failed to update memory statistics: " + e.getMessage());
-            }
-        }
+        currentMemoryUsage = ServerCompat.getHeapUsagePercent();
+        maxMemoryUsage = Math.max(maxMemoryUsage, currentMemoryUsage);
     }
 
-    /**
-     * Updates chunk loading statistics.
-     */
-    private void updateChunkStatistics() {
+    private void updateChunks(long now) {
         if (!ConfigManager.isChunkMonitoringEnabled()) {
             return;
         }
-
-        updateChunkCount();
-        updateChunkLoadingRate();
-    }
-
-    /**
-     * Updates the current chunk count across all worlds.
-     */
-    private void updateChunkCount() {
-        long totalChunks = 0;
-        try {
-            totalChunks = Bukkit.getWorlds().stream()
-                    .mapToLong(world -> world.getLoadedChunks().length)
-                    .sum();
-        } catch (Exception e) {
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().warning("[PerformanceTracker] Failed to count chunks: " + e.getMessage());
-            }
+        totalChunksLoaded = ServerCompat.getTotalLoadedChunks();
+        recentLoads.addLast(new long[]{now, chunksLoadedSinceRun.sumThenReset()});
+        while (now - recentLoads.getFirst()[0] >= 60_000L) {
+            recentLoads.removeFirst();
         }
-        totalChunksLoaded.set(totalChunks);
+        long loads = 0;
+        for (long[] run : recentLoads) {
+            loads += run[1];
+        }
+        chunksPerMinute = (int) loads;
     }
 
-    /**
-     * Updates chunk loading rate tracking.
-     */
-    private void updateChunkLoadingRate() {
-        if (!ConfigManager.isChunkLoadingRateMonitoring()) {
+    // ─── Alerts ─────────────────────────────────────────────────────────
+
+    private void checkTps() {
+        double tps = TPSMonitor.getCurrentTPS();
+        PerformanceState state = tps <= ConfigManager.getTPSCriticalThreshold() ? PerformanceState.CRITICAL
+                : tps <= ConfigManager.getTPSWarningThreshold() ? PerformanceState.WARNING
+                : PerformanceState.GOOD;
+        if (state == reportedTps
+                || state == PerformanceState.GOOD && tps < ConfigManager.getTPSGoodThreshold()) {
             return;
         }
+        if (state == PerformanceState.CRITICAL && !Bukkit.getOnlinePlayers().isEmpty()
+                && EmergencyController.getInstance().announces(EmergencyController.ServerState.CRITICAL)) {
+            return; // The controller reports this itself, together with what is being done.
+        }
+        if (sendStateAlert("tps", state, "tps", tps, ConfigManager.getTPSAlertCooldown())) {
+            reportedTps = state;
+        }
+    }
 
-        long currentTime = System.currentTimeMillis();
-        synchronized (chunkLoadHistory) {
-            chunkLoadHistory.offer(currentTime);
+    /** Judged by what survives garbage collection; plain heap usage is high on any healthy server. */
+    private void checkMemory() {
+        if (!ConfigManager.isMemoryMonitoringEnabled()) {
+            return;
+        }
+        double pressure = ServerCompat.getMemoryPressurePercent();
+        PerformanceState state = pressure >= ConfigManager.getMemoryCriticalThreshold() ? PerformanceState.CRITICAL
+                : pressure >= ConfigManager.getMemoryWarningThreshold() ? PerformanceState.WARNING
+                : PerformanceState.GOOD;
+        if (state == reportedMemory
+                || state == PerformanceState.GOOD && pressure > ConfigManager.getMemoryGoodThreshold()) {
+            return;
+        }
+        if (sendStateAlert("memory", state, "usage", pressure, ConfigManager.getMemoryAlertCooldown())) {
+            reportedMemory = state;
+        }
+    }
 
-            // Remove entries older than 1 minute
-            long cutoffTime = currentTime - 60000;
-            while (!chunkLoadHistory.isEmpty() && chunkLoadHistory.peek() < cutoffTime) {
-                chunkLoadHistory.poll();
-            }
+    private boolean sendStateAlert(String subject, PerformanceState state,
+                                   String placeholder, double value, int cooldownSeconds) {
+        String suffix = state == PerformanceState.GOOD ? "recovery" : state.name().toLowerCase(Locale.ROOT);
+        String key = subject + "-" + suffix;
+        return isDue(key, cooldownSeconds) && send(key,
+                state == PerformanceState.GOOD ? AlertPipeline.AlertLevel.NOTICE : AlertPipeline.AlertLevel.WARNING,
+                Collections.singletonMap(placeholder, String.format(Locale.ROOT, "%.1f", value)));
+    }
+
+    private void checkChunks() {
+        if (!ConfigManager.isChunkMonitoringEnabled()) {
+            return;
+        }
+        int maxChunks = ConfigManager.getMaxLoadedChunksWarning();
+        if (maxChunks > 0 && totalChunksLoaded > maxChunks
+                && isDue("chunks-loaded", CHUNK_ALERT_COOLDOWN_SECONDS)) {
+            Map<String, Object> values = new HashMap<>();
+            values.put("chunks", totalChunksLoaded);
+            values.put("limit", maxChunks);
+            send("chunks-loaded", AlertPipeline.AlertLevel.WARNING, values);
+        }
+        int maxRate = ConfigManager.getChunkLoadingRateThreshold();
+        if (ConfigManager.isChunkLoadingRateMonitoring() && maxRate > 0 && chunksPerMinute > maxRate
+                && isDue("chunk-rate", CHUNK_ALERT_COOLDOWN_SECONDS)) {
+            Map<String, Object> values = new HashMap<>();
+            values.put("rate", chunksPerMinute);
+            values.put("limit", maxRate);
+            send("chunk-rate", AlertPipeline.AlertLevel.WARNING, values);
         }
     }
 
     /**
-     * Checks for performance alerts and sends them if thresholds are exceeded.
+     * Reports a series of freezes. Single freezes on a server that otherwise keeps
+     * up are only recorded, and a permanently lagging server is not reported forever.
      */
-    private void checkPerformanceAlerts() {
+    public void handleLagSpikeAlert(TPSMonitor.LagSpike spike, int spikesInSeries) {
         if (!ConfigManager.isMonitoringAlertsEnabled()) {
             return;
         }
-
-        // Check TPS alerts
-        checkTPSAlerts();
-
-        // Check memory alerts
-        checkMemoryAlerts();
-
-        // Check chunk loading alerts
-        checkChunkAlerts();
-    }
-
-    /**
-     * Checks TPS performance and sends alerts if necessary.
-     */
-    private void checkTPSAlerts() {
-        double currentTPS = TPSMonitor.getCurrentTPS();
-        PerformanceState currentState = determineTPSState(currentTPS);
-
-        if (currentState != lastTPSState) {
-            String alertType = "tps_" + currentState.name().toLowerCase();
-
-            if (canSendAlert(alertType, ConfigManager.getTPSAlertCooldown())) {
-                sendTPSAlert(currentState, currentTPS);
-                recordAlert(alertType);
-            }
-
-            lastTPSState = currentState;
-        }
-    }
-
-    /**
-     * Checks memory performance and sends alerts if necessary.
-     */
-    private void checkMemoryAlerts() {
-        PerformanceState currentState = determineMemoryState(currentMemoryUsage);
-
-        if (currentState != lastMemoryState) {
-            String alertType = "memory_" + currentState.name().toLowerCase();
-
-            if (canSendAlert(alertType, ConfigManager.getMemoryAlertCooldown())) {
-                sendMemoryAlert(currentState, currentMemoryUsage);
-                recordAlert(alertType);
-            }
-
-            lastMemoryState = currentState;
-        }
-    }
-
-    /**
-     * Checks chunk loading performance and sends alerts if necessary.
-     */
-    private void checkChunkAlerts() {
-        long currentChunks = totalChunksLoaded.get();
-        int maxChunksWarning = ConfigManager.getMaxLoadedChunksWarning();
-
-        if (currentChunks > maxChunksWarning) {
-            String alertType = "chunks_overload";
-
-            if (canSendAlert(alertType, 300)) { // 5 minute cooldown for chunk alerts
-                sendChunkAlert(currentChunks, maxChunksWarning);
-                recordAlert(alertType);
-            }
-        }
-
-        // Check chunk loading rate
-        if (ConfigManager.isChunkLoadingRateMonitoring()) {
-            int loadingRate = getCurrentChunkLoadingRate();
-            int threshold = ConfigManager.getChunkLoadingRateThreshold();
-
-            if (loadingRate > threshold) {
-                String alertType = "chunk_loading_rate";
-
-                if (canSendAlert(alertType, 120)) { // 2 minute cooldown
-                    sendChunkLoadingRateAlert(loadingRate, threshold);
-                    recordAlert(alertType);
-                }
-            }
-        }
-    }
-
-    /**
-     * Handles lag spike alerts from TPSMonitor.
-     * Auto-mutes after {LAG_SPIKE_AUTO_MUTE_AFTER} consecutive alerts without TPS recovery.
-     * Resumes alerting when TPS recovers above warning threshold.
-     */
-    public void handleLagSpikeAlert(TPSMonitor.LagSpike lagSpike, int consecutiveSpikes) {
-        double currentTPS = TPSMonitor.getCurrentTPS();
-
-        // Check if TPS has recovered — unmute and reset
-        if (currentTPS >= ConfigManager.getTPSWarningThreshold()) {
-            if (lagSpikeAlertsMuted) {
-                LagXpert.getInstance().getLogger().info(
-                        "[PerformanceTracker] Lag spike alerts unmuted — TPS recovered to " +
-                                String.format("%.2f", currentTPS));
-            }
-            lagSpikeAlertsMuted = false;
-            consecutiveLagSpikeAlerts = 0;
+        if (TPSMonitor.getCurrentTPS() >= ConfigManager.getTPSWarningThreshold()) {
+            lagSpikeAlertsInARow = 0;
             return;
         }
-
-        // Auto-muted: don't send more alerts
-        if (lagSpikeAlertsMuted) {
+        int muteAfter = ConfigManager.getLagSpikeAutoMuteAfter();
+        if (muteAfter > 0 && lagSpikeAlertsInARow >= muteAfter
+                || !isDue("lag-spike", ConfigManager.getLagSpikeAlertCooldown())) {
             return;
         }
+        lagSpikeAlertsInARow++;
+        String millis = String.format(Locale.ROOT, "%.0f", spike.getDuration());
+        Map<String, Object> values = new HashMap<>();
+        values.put("duration", millis);
+        values.put("tick_time", millis);
+        values.put("count", spikesInSeries);
+        values.put("cause", spike.getPossibleCause());
+        send("lag-spike", AlertPipeline.AlertLevel.WARNING, values);
+    }
 
-        String alertType = "lag_spike";
-
-        // Enforce cooldown between individual lag spike alerts
-        if (!canSendAlert(alertType, Math.max(ConfigManager.getLagSpikeAlertCooldown(), 60))) {
-            return;
+    private boolean isDue(String key, int cooldownSeconds) {
+        long now = System.currentTimeMillis();
+        Long last = lastAlertAt.get(key);
+        if (last != null && now - last < cooldownSeconds * 1000L) {
+            return false;
         }
-
-        consecutiveLagSpikeAlerts++;
-
-        // Auto-mute after N consecutive alerts
-        int autoMuteAfter = ConfigManager.getLagSpikeAutoMuteAfter();
-        if (autoMuteAfter > 0 && consecutiveLagSpikeAlerts >= autoMuteAfter) {
-            lagSpikeAlertsMuted = true;
-            LagXpert.getInstance().getLogger().warning(
-                    "[PerformanceTracker] Lag spike alerts auto-muted after " +
-                            consecutiveLagSpikeAlerts + " consecutive alerts. " +
-                            "TPS is " + String.format("%.2f", currentTPS) +
-                            ". Alerts will resume when TPS recovers above " +
-                            String.format("%.2f", ConfigManager.getTPSWarningThreshold()) + ".");
-            return;
-        }
-
-        sendLagSpikeAlert(lagSpike, consecutiveSpikes);
-        recordAlert(alertType);
+        lastAlertAt.put(key, now);
+        return true;
     }
 
-    /**
-     * Determines TPS performance state based on current TPS.
-     */
-    private PerformanceState determineTPSState(double tps) {
-        if (tps <= ConfigManager.getTPSCriticalThreshold()) {
-            return PerformanceState.CRITICAL;
-        } else if (tps <= ConfigManager.getTPSWarningThreshold()) {
-            return PerformanceState.WARNING;
-        } else {
-            return PerformanceState.GOOD;
-        }
-    }
-
-    /**
-     * Determines memory performance state based on current usage.
-     */
-    private PerformanceState determineMemoryState(double memoryUsage) {
-        if (memoryUsage >= ConfigManager.getMemoryCriticalThreshold()) {
-            return PerformanceState.CRITICAL;
-        } else if (memoryUsage >= ConfigManager.getMemoryWarningThreshold()) {
-            return PerformanceState.WARNING;
-        } else {
-            return PerformanceState.GOOD;
-        }
-    }
-
-    /**
-     * Sends TPS-related alerts.
-     */
-    private void sendTPSAlert(PerformanceState state, double tps) {
-        String messageKey;
-        switch (state) {
-            case CRITICAL:
-                messageKey = "alerts.messages.tps-critical";
-                break;
-            case WARNING:
-                messageKey = "alerts.messages.tps-warning";
-                break;
-            case GOOD:
-                messageKey = "alerts.messages.tps-recovery";
-                break;
-            default:
-                return;
-        }
-
-        String message = getAlertMessage(messageKey).replace("{tps}", String.format("%.2f", tps));
-        broadcastAlert(message);
-    }
-
-    /**
-     * Sends memory-related alerts.
-     */
-    private void sendMemoryAlert(PerformanceState state, double usage) {
-        String messageKey;
-        switch (state) {
-            case CRITICAL:
-                messageKey = "alerts.messages.memory-critical";
-                break;
-            case WARNING:
-                messageKey = "alerts.messages.memory-warning";
-                break;
-            case GOOD:
-                messageKey = "alerts.messages.memory-recovery";
-                break;
-            default:
-                return;
-        }
-
-        String message = getAlertMessage(messageKey).replace("{usage}", String.format("%.1f", usage));
-        broadcastAlert(message);
-    }
-
-    /**
-     * Sends chunk-related alerts.
-     */
-    private void sendChunkAlert(long currentChunks, int threshold) {
-        String message = MessageManager.color("&e[Performance Alert] &fHigh chunk count: &e" + currentChunks + "&f. Threshold: &e" + threshold + "&f.");
-        broadcastAlert(message);
-    }
-
-    /**
-     * Sends chunk loading rate alerts.
-     */
-    private void sendChunkLoadingRateAlert(int rate, int threshold) {
-        String message = MessageManager.color("&e[Performance Alert] &fHigh chunk loading rate: &e" + rate + "&f chunks/min. Threshold: &e" + threshold + "&f.");
-        broadcastAlert(message);
-    }
-
-    /**
-     * Sends lag spike alerts.
-     */
-    private void sendLagSpikeAlert(TPSMonitor.LagSpike lagSpike, int consecutiveSpikes) {
-        String message = getAlertMessage("alerts.messages.lag-spike")
-                .replace("{duration}", String.format("%.2f", lagSpike.getDuration()))
-                .replace("{tick_time}", String.format("%.2f", lagSpike.getTickTime()));
-
-        broadcastAlert(message + " &7(Consecutive: &e" + consecutiveSpikes + "&7)");
-    }
-
-    /**
-     * Gets an alert message from configuration with fallback.
-     */
-    private String getAlertMessage(String key) {
-        try {
-            return MessageManager.get(key);
-        } catch (Exception e) {
-            return "&c[Performance Alert] &fPerformance issue detected!";
-        }
-    }
-
-    /**
-     * Broadcasts an alert to console and eligible players via the unified AlertPipeline.
-     * Enhanced to check if players are online before sending performance alerts.
-     */
-    private void broadcastAlert(String message) {
-        boolean hasPlayersOnline = !Bukkit.getOnlinePlayers().isEmpty();
-        boolean skipWhenNoPlayers = ConfigManager.shouldSkipAlertsWhenNoPlayersOnline();
-
-        // Determine target based on player presence
-        AlertPipeline.AlertTarget target;
-        if (!hasPlayersOnline && skipWhenNoPlayers) {
-            target = AlertPipeline.AlertTarget.CONSOLE;
-        } else {
-            target = AlertPipeline.AlertTarget.PLAYERS_WITH_PERMISSION;
-        }
-
-        AlertPipeline.AlertContext ctx = AlertPipeline.AlertContext
-                .builder(AlertPipeline.AlertLevel.WARNING, "performance-alert")
-                .rawMessage(message)
-                .target(target)
+    private static boolean send(String messageKey, AlertPipeline.AlertLevel level, Map<String, Object> values) {
+        boolean toPlayers = ConfigManager.shouldSendAlertsToPlayers();
+        return AlertPipeline.getInstance().send(AlertPipeline.AlertContext
+                .builder(level, "performance")
+                .contextKey(messageKey)
+                .messagePath("alerts.messages." + messageKey)
+                .placeholders(values)
+                .target(toPlayers ? AlertPipeline.AlertTarget.PLAYERS_WITH_PERMISSION
+                        : AlertPipeline.AlertTarget.CONSOLE)
                 .permission(ConfigManager.getPlayerAlertPermission())
                 .logToConsole(ConfigManager.shouldSendAlertsToConsole())
-                .logToActionLogger(true)
-                .build();
-
-        AlertPipeline.getInstance().send(ctx);
+                .build());
     }
 
-    /**
-     * Checks if an alert can be sent based on cooldown.
-     */
-    private boolean canSendAlert(String alertType, int cooldownSeconds) {
-        long currentTime = System.currentTimeMillis();
-        Long lastSent = alertCooldowns.get(alertType);
+    // ─── History and daily report ───────────────────────────────────────
 
-        if (lastSent == null) {
-            return true;
-        }
-
-        return (currentTime - lastSent) >= (cooldownSeconds * 1000L);
-    }
-
-    /**
-     * Records that an alert was sent.
-     */
-    private void recordAlert(String alertType) {
-        alertCooldowns.put(alertType, System.currentTimeMillis());
-    }
-
-    /**
-     * Creates a performance snapshot for analytics.
-     */
-    private void createPerformanceSnapshot() {
-        if (!ConfigManager.isTPSHistoryEnabled()) {
+    private void takeSnapshot(long now) {
+        if (!ConfigManager.isTPSHistoryEnabled()
+                || now - lastSnapshotTime < ConfigManager.getTPSSnapshotIntervalSeconds() * 1000L) {
             return;
         }
+        lastSnapshotTime = now;
+        synchronized (HISTORY) {
+            HISTORY.addLast(new PerformanceSnapshot(now, TPSMonitor.getCurrentTPS(),
+                    currentMemoryUsage, totalChunksLoaded, TPSMonitor.getAverageTickTime()));
+            while (HISTORY.size() > Math.max(1, ConfigManager.getTPSMaxRecords())) {
+                HISTORY.removeFirst();
+            }
+        }
+    }
 
-        long currentTime = System.currentTimeMillis();
-        int snapshotInterval = ConfigManager.getTPSSnapshotIntervalSeconds() * 1000;
+    private static boolean isReportHourReached() {
+        try {
+            return !LocalTime.now().isBefore(LocalTime.parse(ConfigManager.getDailyReportTime()));
+        } catch (DateTimeParseException e) {
+            return false;
+        }
+    }
 
-        if (currentTime - lastSnapshotTime >= snapshotInterval) {
-            PerformanceSnapshot snapshot = new PerformanceSnapshot(
-                    currentTime,
-                    TPSMonitor.getCurrentTPS(),
-                    currentMemoryUsage,
-                    totalChunksLoaded.get(),
-                    TPSMonitor.getAverageTickTime()
-            );
+    /** Once a day: how the server did and what the plugin removed or limited. */
+    private void sendDailyReport() {
+        LocalDate today = LocalDate.now();
+        if (!ConfigManager.isDailyReportsEnabled() || today.equals(lastReportDay) || !isReportHourReached()) {
+            return;
+        }
+        lastReportDay = today;
 
-            synchronized (performanceHistory) {
-                performanceHistory.add(snapshot);
-
-                // Cleanup old snapshots if auto-cleanup is enabled
-                if (ConfigManager.isTPSAutoCleanup()) {
-                    int maxRecords = ConfigManager.getTPSMaxRecords();
-                    while (performanceHistory.size() > maxRecords) {
-                        performanceHistory.remove(0);
-                    }
+        long since = System.currentTimeMillis() - 86_400_000L;
+        double tpsSum = 0;
+        double lowest = 20.0;
+        int readings = 0;
+        synchronized (HISTORY) {
+            for (PerformanceSnapshot snapshot : HISTORY) {
+                if (snapshot.getTimestamp() >= since) {
+                    tpsSum += snapshot.getTps();
+                    lowest = Math.min(lowest, snapshot.getTps());
+                    readings++;
                 }
             }
-
-            lastSnapshotTime = currentTime;
         }
+        Map<ActionLogger.ActionType, Integer> affected = new EnumMap<>(ActionLogger.ActionType.class);
+        for (ActionLogger.ActionRecord record : ActionLogger.getInstance().getSince(since)) {
+            affected.merge(record.getType(), Math.max(1, record.getCount()), Integer::sum);
+        }
+
+        Map<String, Object> values = new HashMap<>();
+        values.put("tps", String.format(Locale.ROOT, "%.1f", readings > 0 ? tpsSum / readings : TPSMonitor.getLongTermTPS()));
+        values.put("lowest", String.format(Locale.ROOT, "%.1f", lowest));
+        values.put("mobs", affected.getOrDefault(ActionLogger.ActionType.MOB_REMOVED, 0)
+                + affected.getOrDefault(ActionLogger.ActionType.MOB_REMOVED_BULK, 0));
+        values.put("items", affected.getOrDefault(ActionLogger.ActionType.ITEM_CLEARED, 0)
+                + affected.getOrDefault(ActionLogger.ActionType.ITEM_CLEARED_BULK, 0));
+        values.put("entities", affected.getOrDefault(ActionLogger.ActionType.ENTITY_CLEANED, 0)
+                + affected.getOrDefault(ActionLogger.ActionType.ENTITY_CLEANED_BULK, 0));
+        values.put("chunks", affected.getOrDefault(ActionLogger.ActionType.CHUNK_UNLOADED, 0));
+        values.put("clocks", affected.getOrDefault(ActionLogger.ActionType.REDSTONE_DISABLED, 0)
+                + affected.getOrDefault(ActionLogger.ActionType.REDSTONE_CIRCUIT_BROKEN, 0));
+        LagXpert.getInstance().getLogger().info(org.bukkit.ChatColor.stripColor(
+                MessageManager.getFormatted("alerts.messages.daily-report", values)));
     }
 
-    /**
-     * Gets the current chunk loading rate (chunks per minute).
-     */
-    private int getCurrentChunkLoadingRate() {
-        synchronized (chunkLoadHistory) {
-            return chunkLoadHistory.size();
-        }
-    }
+    // ─── Readings ───────────────────────────────────────────────────────
 
-    // Public getters for performance data
+    /** Heap in use as a percentage, including garbage that has not been collected yet. */
     public static double getCurrentMemoryUsage() {
-        return instance != null ? instance.currentMemoryUsage : 0.0;
+        return instance != null ? instance.currentMemoryUsage : ServerCompat.getHeapUsagePercent();
     }
 
     public static double getMaxMemoryUsage() {
-        return instance != null ? instance.maxMemoryUsage : 0.0;
+        return instance != null ? instance.maxMemoryUsage : ServerCompat.getHeapUsagePercent();
     }
 
     public static long getTotalMemory() {
-        return instance != null ? instance.totalMemory : 0L;
+        return Runtime.getRuntime().maxMemory();
     }
 
     public static long getUsedMemory() {
-        return instance != null ? instance.usedMemory : 0L;
+        return Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
     }
 
     public static long getFreeMemory() {
-        return instance != null ? instance.freeMemory : 0L;
+        return getTotalMemory() - getUsedMemory();
     }
 
     public static long getTotalChunksLoaded() {
-        return instance != null ? instance.totalChunksLoaded.get() : 0L;
+        PerformanceTracker tracker = instance;
+        return tracker != null && tracker.totalChunksLoaded > 0
+                ? tracker.totalChunksLoaded : ServerCompat.getTotalLoadedChunks();
     }
 
+    /** Chunks loaded per minute, measured since the previous reading. */
     public static int getChunkLoadingRate() {
-        return instance != null ? instance.getCurrentChunkLoadingRate() : 0;
+        return instance != null ? instance.chunksPerMinute : 0;
     }
 
     public static List<PerformanceSnapshot> getPerformanceHistory() {
-        if (instance == null) {
-            return Collections.emptyList();
-        }
-        synchronized (instance.performanceHistory) {
-            return new ArrayList<>(instance.performanceHistory);
+        synchronized (HISTORY) {
+            return new ArrayList<>(HISTORY);
         }
     }
 
-    /**
-     * Gets comprehensive performance statistics.
-     */
     public static Map<String, Object> getPerformanceStatistics() {
         Map<String, Object> stats = new HashMap<>();
-
-        if (instance != null) {
-            stats.put("memory_usage_percent", instance.currentMemoryUsage);
-            stats.put("memory_used_mb", instance.usedMemory / 1024 / 1024);
-            stats.put("memory_total_mb", instance.totalMemory / 1024 / 1024);
-            stats.put("memory_free_mb", instance.freeMemory / 1024 / 1024);
-            stats.put("chunks_loaded", instance.totalChunksLoaded.get());
-            stats.put("chunk_loading_rate", instance.getCurrentChunkLoadingRate());
-            stats.put("performance_snapshots", instance.performanceHistory.size());
-        }
-
+        stats.put("memory_usage_percent", getCurrentMemoryUsage());
+        stats.put("memory_pressure_percent", ServerCompat.getMemoryPressurePercent());
+        stats.put("memory_used_mb", getUsedMemory() / 1024 / 1024);
+        stats.put("memory_total_mb", getTotalMemory() / 1024 / 1024);
+        stats.put("memory_free_mb", getFreeMemory() / 1024 / 1024);
+        stats.put("chunks_loaded", getTotalChunksLoaded());
+        stats.put("chunk_loading_rate", getChunkLoadingRate());
+        stats.put("performance_snapshots", getPerformanceHistory().size());
         stats.put("current_tps", TPSMonitor.getCurrentTPS());
         stats.put("average_tick_time", TPSMonitor.getAverageTickTime());
         stats.put("max_tick_time", TPSMonitor.getMaxTickTime());
-
         return stats;
     }
 
-    /**
-     * Resets all performance statistics.
-     */
     public static void resetStatistics() {
-        if (instance != null) {
-            instance.maxMemoryUsage = 0.0;
-            instance.chunksLoadedThisMinute.set(0);
-            instance.chunksUnloadedThisMinute.set(0);
-
-            synchronized (instance.chunkLoadHistory) {
-                instance.chunkLoadHistory.clear();
-            }
-
-            synchronized (instance.performanceHistory) {
-                instance.performanceHistory.clear();
-            }
-
-            instance.alertCooldowns.clear();
+        PerformanceTracker tracker = instance;
+        if (tracker != null) {
+            tracker.maxMemoryUsage = 0.0;
+            tracker.chunksLoadedSinceRun.reset();
+            tracker.lastAlertAt.clear();
         }
-
+        synchronized (HISTORY) {
+            HISTORY.clear();
+        }
         TPSMonitor.resetStatistics();
     }
 }

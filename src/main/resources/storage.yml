@@ -1,37 +1,45 @@
-# LagXpert - Storage and Block Limits Configuration
+# LagXpert - Block limits per chunk
 # -----------------------------------------------------------------------------
-# This file defines the maximum number of certain storage-related or
-# potentially lag-intensive blocks allowed per chunk.
+# Stops players from placing more of a block than allowed in one chunk
+# (16x16 blocks, full height). Blocks that are already there are never removed.
+# Needs 'modules.storage: true' in config.yml.
 #
-# When these limits are exceeded during block placement (by StorageListener)
-# or detected by a chunk scan (by AutoChunkScanTask), warnings may be issued
-# or actions may be taken, based on plugin configuration and permissions.
+# 0 or less = no limit.
 #
-# IMPORTANT: The entire storage limiting module must first be enabled via
-# 'modules.storage: true' in the main 'config.yml'.
-# Settings in this file only apply if that master module toggle is active.
+# The defaults leave room for normal survival bases and farms and only stop
+# extreme builds. Lower them if /lagxpert diagnose keeps showing chunks full of
+# one block; raise them if your players build large storage rooms or machines.
+#
+# While the server is under heavy load these limits can drop for a while
+# (see 'adaptive-thresholds' in config.yml). Players are told it is temporary.
+#
+# Other limit for one player or rank: lagxpert.limits.<type>.<number>
+#   for example lagxpert.limits.hoppers.100 or lagxpert.limits.shulker_boxes.90
+# No limit for a player or rank: lagxpert.bypass.<type>
 # -----------------------------------------------------------------------------
 
 limits:
-  # Standard Storage Blocks
-  chests-per-chunk: 20             # Limit for regular Chests and Trapped Chests combined.
-  hoppers-per-chunk: 8             # Limit for Hoppers.
-  furnaces-per-chunk: 10           # Limit for standard Furnaces.
-  blast_furnaces-per-chunk: 6      # Limit for Blast Furnaces.
-  smokers-per-chunk: 6             # Limit for Smokers. (Ensure ConfigManager loads this)
-  barrels-per-chunk: 10            # Limit for Barrels.
-  shulker_boxes-per-chunk: 5       # Limit for all types of Shulker Boxes.
+  # Hoppers cost the most: each one looks for items many times per second.
+  # An automatic item sorter uses about 3 per item type.
+  hoppers-per-chunk: 48
 
-  # Redstone Components & Other Utility Blocks
-  droppers-per-chunk: 10           # Limit for Droppers.
-  dispensers-per-chunk: 10         # Limit for Dispensers.
-  observers-per-chunk: 10          # Limit for Observers.
-  pistons-per-chunk: 12            # Limit for Pistons (both regular and sticky).
-  tnt-per-chunk: 6                 # Limit for TNT blocks.
+  # Containers cost little until there are hundreds of them in one chunk.
+  # Normal, trapped and copper chests count together. Ender chests do not count.
+  chests-per-chunk: 128
+  barrels-per-chunk: 128
+  shulker_boxes-per-chunk: 64      # All colours together.
 
-    # Entities (Optional - Current implementation might not check this on block placement)
-    # hopper_minecarts-per-chunk: 4    # Limit for Hopper Minecarts (entities).
-    # Note: Limiting entities like minecarts per chunk would typically be
-    # handled by EntityListener or AutoChunkScanTask, not StorageListener (which is for blocks).
-    # This key is not actively used by ConfigManager in the last reviewed version.
-  # Implementation for this limit would need to be added to the Java code.
+  # Furnaces only cost something while they are burning.
+  furnaces-per-chunk: 64
+  blast_furnaces-per-chunk: 32
+  smokers-per-chunk: 32
+
+  droppers-per-chunk: 48
+  dispensers-per-chunk: 48
+
+  # Parts of farms and doors. Fast machines are handled by redstone.yml.
+  observers-per-chunk: 96
+  pistons-per-chunk: 96            # Normal and sticky together.
+
+  # Many TNT blocks exploding at once can freeze the server.
+  tnt-per-chunk: 64

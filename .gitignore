@@ -37,7 +37,5 @@ build/
 ### Mac OS ###
 .DS_Store
 
-### Claude Code ###
-.claude/
-CLAUDE.md
+### Local notes ###
 overview.md

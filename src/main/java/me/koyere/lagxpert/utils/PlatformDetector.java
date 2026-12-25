@@ -52,22 +52,18 @@ public class PlatformDetector {
             // Check for Folia first (most specific)
             if (checkFoliaSupport()) {
                 platformType = PlatformType.FOLIA;
-                LagXpert.getInstance().getLogger().info("[PlatformDetector] Detected Folia server - Using region-based scheduling");
             }
             // Check for Paper
             else if (checkPaperSupport()) {
                 platformType = PlatformType.PAPER;
-                LagXpert.getInstance().getLogger().info("[PlatformDetector] Detected Paper server");
             }
             // Check for Spigot
             else if (checkSpigotSupport()) {
                 platformType = PlatformType.SPIGOT;
-                LagXpert.getInstance().getLogger().info("[PlatformDetector] Detected Spigot server");
             }
             // Fallback to Bukkit
             else {
                 platformType = PlatformType.BUKKIT;
-                LagXpert.getInstance().getLogger().info("[PlatformDetector] Detected Bukkit server");
             }
             
             // Detect Bedrock compatibility plugins
@@ -76,55 +72,46 @@ public class PlatformDetector {
         } catch (Exception e) {
             // Fallback to safest option
             platformType = PlatformType.BUKKIT;
-            LagXpert.getInstance().getLogger().warning("[PlatformDetector] Platform detection failed, falling back to Bukkit: " + e.getMessage());
+            LagXpert.getInstance().getLogger().warning("Platform detection failed, falling back to Bukkit: " + e.getMessage());
         }
     }
     
     /**
-     * Checks if the server is running Folia by looking for Folia-specific classes.
-     * Uses Class.forName to avoid compile-time dependencies.
+     * Detects regionised threading rather than the "Folia" brand name, so forks
+     * such as Canvas, Luminol or Kaiiju are recognised under their own names.
+     *
+     * Paper ships the same scheduler interfaces but backs them with "Fallback"
+     * implementations that run on the main thread, which is what tells them apart.
      */
     private static boolean checkFoliaSupport() {
+        String pkg = "io.papermc.paper.threadedregions.";
+        hasRegionScheduler = classExists(pkg + "scheduler.RegionScheduler");
+        hasAsyncScheduler = classExists(pkg + "scheduler.AsyncScheduler");
+        hasGlobalRegionScheduler = classExists(pkg + "scheduler.GlobalRegionScheduler");
+
+        if (classExists(pkg + "RegionizedServer")) {
+            return true;
+        }
+        if (!hasRegionScheduler) {
+            return false;
+        }
         try {
-            // First check if we have the Folia classes
-            Class.forName("io.papermc.paper.threadedregions.scheduler.RegionScheduler");
-            hasRegionScheduler = true;
-            
-            Class.forName("io.papermc.paper.threadedregions.scheduler.AsyncScheduler");
-            hasAsyncScheduler = true;
-            
-            Class.forName("io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler");
-            hasGlobalRegionScheduler = true;
-            
-            // Now check if this is actually Folia or just Paper with Folia classes
-            // Folia has a specific method that Paper doesn't implement the same way
-            String serverVersion = Bukkit.getVersion().toLowerCase();
-            String serverName = Bukkit.getName().toLowerCase();
-            
-            // Check for Folia-specific identifiers
-            if (serverVersion.contains("folia") || serverName.contains("folia")) {
-                return true;
-            }
-            
-            // Additional check: Try to access Folia-specific runtime behavior
-            try {
-                // This method exists in Folia but behaves differently in Paper
-                Class<?> serverClass = Class.forName("org.bukkit.Bukkit");
-                java.lang.reflect.Method method = serverClass.getMethod("getRegionScheduler");
-                Object scheduler = method.invoke(null);
-                
-                // If we got here and scheduler is not null, it's likely real Folia
-                return scheduler != null && scheduler.getClass().getName().contains("folia");
-            } catch (Exception e) {
-                // If this fails, it's probably Paper with Folia classes but not real Folia
-                return false;
-            }
-            
-        } catch (ClassNotFoundException e) {
+            Object scheduler = Bukkit.class.getMethod("getRegionScheduler").invoke(null);
+            return scheduler != null && !scheduler.getClass().getSimpleName().contains("Fallback");
+        } catch (ReflectiveOperationException e) {
             return false;
         }
     }
-    
+
+    private static boolean classExists(String name) {
+        try {
+            Class.forName(name);
+            return true;
+        } catch (ClassNotFoundException | LinkageError e) {
+            return false;
+        }
+    }
+
     /**
      * Checks if the server is running Paper.
      */
@@ -166,14 +153,6 @@ public class PlatformDetector {
         
         // Check for Floodgate
         isFloodgateEnabled = Bukkit.getPluginManager().getPlugin("floodgate") != null;
-        
-        if (isGeyserEnabled) {
-            LagXpert.getInstance().getLogger().info("[PlatformDetector] Geyser detected - Bedrock compatibility enabled");
-        }
-        
-        if (isFloodgateEnabled) {
-            LagXpert.getInstance().getLogger().info("[PlatformDetector] Floodgate detected - Enhanced Bedrock support enabled");
-        }
     }
     
     // Public getters for platform information
@@ -228,22 +207,18 @@ public class PlatformDetector {
      * Returns a summary of detected platform features.
      */
     public static String getPlatformSummary() {
-        StringBuilder summary = new StringBuilder();
-        summary.append("Platform: ").append(getPlatformType().getDisplayName());
-        
-        if (hasBedrockSupport()) {
-            summary.append(" | Bedrock: ");
-            if (isGeyserEnabled) summary.append("Geyser ");
-            if (isFloodgateEnabled) summary.append("Floodgate");
-        }
-        
+        StringBuilder summary = new StringBuilder(Bukkit.getName());
+        String version = Bukkit.getBukkitVersion();
+        int dash = version.indexOf('-');
+        summary.append(' ').append(dash > 0 ? version.substring(0, dash) : version);
         if (isFolia()) {
-            summary.append(" | Folia Features: ");
-            if (hasRegionScheduler) summary.append("RegionScheduler ");
-            if (hasAsyncScheduler) summary.append("AsyncScheduler ");
-            if (hasGlobalRegionScheduler) summary.append("GlobalRegionScheduler");
+            summary.append(" (regionised threading)");
         }
-        
+        if (hasBedrockSupport()) {
+            summary.append(" + Bedrock via ");
+            summary.append(isGeyserEnabled && isFloodgateEnabled ? "Geyser/Floodgate"
+                    : isGeyserEnabled ? "Geyser" : "Floodgate");
+        }
         return summary.toString();
     }
 }

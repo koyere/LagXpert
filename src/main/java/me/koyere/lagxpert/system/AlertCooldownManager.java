@@ -1,4 +1,4 @@
-package me.koyere.lagxpert.system; // Or me.koyere.lagxpert.utils;
+package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.utils.ConfigManager;
 import org.bukkit.entity.Player;
@@ -45,6 +45,12 @@ public class AlertCooldownManager {
         // Get the cooldown map for this specific player.
         // computeIfAbsent ensures the inner map is created if it's the player's first alert.
         Map<String, Long> playerSpecificCooldowns = playerAlertCooldowns.computeIfAbsent(playerUUID, k -> new ConcurrentHashMap<>());
+
+        if (playerSpecificCooldowns.size() > 200) {
+            // Keys contain the chunk, so a travelling player keeps adding new ones.
+            playerSpecificCooldowns.values().removeIf(
+                    sentAt -> currentTimeMillis - sentAt >= cooldownSeconds * 1000L);
+        }
 
         Long lastSentTimestamp = playerSpecificCooldowns.get(alertKey);
 
@@ -97,14 +103,7 @@ public class AlertCooldownManager {
     }
 
 
-    // Optional: Method to clear cooldowns for a player if they log out, to prevent memory buildup.
-    // This would be called from a PlayerQuitEvent listener.
-    /**
-     * Clears all recorded alert cooldowns for a specific player.
-     * Useful to call when a player logs out to free up memory.
-     *
-     * @param playerUUID The UUID of the player whose cooldowns should be cleared.
-     */
+    /** Forgets a player's cooldowns. Called when the player leaves. */
     public static void clearCooldownsForPlayer(UUID playerUUID) {
         if (playerUUID != null) {
             playerAlertCooldowns.remove(playerUUID);

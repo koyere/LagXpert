@@ -1,395 +1,551 @@
-# ──────────────────────────────────────────────
-#  LagXpert Free - Customizable Messages File
-# ──────────────────────────────────────────────
-# Here you can translate and customize all messages LagXpert shows to users.
-# - Use '&' for color codes (e.g., &a for light green, &c for light red).
-# - Placeholders like {placeholder_name} will be replaced with dynamic values by the plugin.
+# LagXpert - Messages
+# -----------------------------------------------------------------------------
+# Every text the plugin shows. Change or translate what you like, then run
+# /lagxpert reload. A key you delete falls back to the English original.
 #
-# Message Structure:
-# Each limit message supports two variants:
-#   full:  The complete message shown in chat.
-#   short: A compact version shown in the action bar.
-# If only a string is provided (no full/short), it will be used for both.
-# ──────────────────────────────────────────────
+#   &a, &c, ...   colours
+#   {name}        filled in by the plugin; only the ones already used in a text work
+#   [/command]    a command that Java players can click
+# -----------------------------------------------------------------------------
 
-# Prefix used in most plugin messages.
 prefix: "&7[&bLagXpert&7] "
 
-# == Message Delivery Configuration ==
+# Where players are told that a limit stopped them: chat, actionbar or both.
 delivery:
-  # Default method for general messages (chat, actionbar, both)
   default-method: "chat"
-  
-  # Settings for restriction messages (when players exceed limits)
   restrictions:
-    # How to deliver restriction messages (chat, actionbar, both)
     method: "actionbar"
-    # Cooldown in seconds for restriction messages (can be lower for actionbar)
-    cooldown: 5
 
-# == General Plugin and Command Messages ==
 general:
-  no-permission: "&cYou don't have permission to use this command."
-  players-only: "&cThis command can only be used by players."
-  invalid-command: "&cUnknown subcommand. Use &e/lagxpert help &cfor available commands."
-  unknown-subcommand: "&cUnknown subcommand: &e{subcommand}&c. Use &e/lagxpertgui help &cfor available commands."
-  command-not-implemented: "&eThis feature is not yet implemented."
-  config-reloaded: "&aLagXpert configuration has been reloaded successfully!"
-  config-reloaded-partial: "&eConfiguration reloaded, but &c{count} &esubsystem(s) failed: &f{subsystems}&e. Check the console."
-  error-occurred: "&cAn error occurred. Please check the console."
+  no-permission: "&cYou don't have permission to do that."
+  players-only: "&cOnly players in the game can use this command."
+  unknown-subcommand: "&cThere is no '{subcommand}'. &7All commands: [/lagxpert help]"
+  config-reloaded: "&aConfiguration reloaded. All changes are active."
+  reload-problems: "&eReloaded, but there is a problem with: &f{problems}&e. Details are in the console."
 
-# == /lagxpert Command & Help Menu (/lagxpert help) ==
+# How the server is doing, in one sentence. Shown first almost everywhere.
+health:
+  healthy: "&aThe server is running fine."
+  busy-memory: "&eRunning, but memory is getting tight ({memory}% still in use after cleanup)."
+  busy-freezes: "&eRunning, but it froze {count} times in the last 10 minutes."
+  busy-ticks: "&eStill at full speed, but nearly at its limit: {mspt} of 50 ms used per tick."
+  struggling-tps: "&cThe server is lagging: {tps} instead of 20 ticks per second."
+  struggling-memory: "&cThe server is short of memory ({memory}% still in use after cleanup)."
+  unknown: "&7No measurements: the monitoring module is off (config.yml, modules.monitoring)."
+  numbers: "&7TPS &f{tps} &8| &7tick time &f{mspt} ms &8| &7memory &f{memory}% &8| &7chunks &f{chunks}"
+  numbers-no-mspt: "&7TPS &f{tps} &8| &7memory &f{memory}% &8| &7chunks &f{chunks}"
+
+# /lagxpert
+home:
+  title: "&b&lLagXpert &7{version}"
+  broken-file: "&c{file} has a mistake and is ignored: {problem}. &7Fix it, then [/lagxpert reload]"
+  diagnose: " [/lagxpert diagnose] &7Find out what causes lag and where"
+  optimize: " [/lagxpert optimize] &7Clean up now"
+  profile: " [/lagxpert profile] &7Set all limits at once"
+  gui: " [/lagxpert gui] &7Settings menu"
+  help: " [/lagxpert help] &7All commands"
+
+# /lagxpert help
 help:
-  inspect: " &e/lagxpert inspect <x> <z> [world] &8- &7Inspect a specific chunk."
-  chunkstatus: " &e/chunkstatus &8- &7Show info about your current chunk."
-  abyss: " &e/abyss &8- &7Recover recently cleared items."
-  reload: " &e/lagxpert reload &8- &7Reload all configuration files."
-  clearitems: " &e/clearitems [all|world] &8- &7Manually clear dropped items."
-  optimize: " &e/lagxpert optimize &8- &7Run full optimization pass."
-  status: " &e/lagxpert status &8- &7Show performance dashboard."
-  emergency: " &e/lagxpert emergency [status|force-normal] &8- &7Emergency controls."
-  profile: " &e/lagxpert profile [list|<name>|revert] &8- &7Apply an optimization profile."
-  diagnose: " &e/lagxpert diagnose &8- &7Find what is causing lag and where."
+  title: "&b&lLagXpert commands"
+  sections:
+    understand: "&eUnderstand"
+    act: "&eAct"
+    configure: "&eConfigure"
+  commands:
+    status: " [/lagxpert status] &7What is going on, and what LagXpert did"
+    diagnose: " [/lagxpert diagnose] &7What causes lag, where, and what to do"
+    inspect: " [/lagxpert inspect <chunkX> <chunkZ> <world>] &7Contents of any chunk"
+    chunkstatus: " [/chunkstatus] &7Contents and limits of the chunk you are in"
+    tps: " [/lagxpert tps] &7Measurements in detail"
+    optimize: " [/lagxpert optimize] &7Remove surplus mobs, junk and dropped items now"
+    clearitems: " [/clearitems <all or world>] &7Remove dropped items now"
+    abyss: " [/abyss] &7Get back your items that were cleared"
+    profile: " [/lagxpert profile] &7Ready-made settings, with undo"
+    gui: " [/lagxpert gui] &7Change settings in a menu"
+    emergency: " [/lagxpert emergency] &7Automatic relief during overload"
+    reload: " [/lagxpert reload] &7Apply changes made in the files"
 
-# == /lagxpert profile Command ==
-profile:
-  header: "&b&lOptimization Profiles"
-  none-active: "&7Active profile: &fnone &8(using your own configuration)"
-  active: "&7Active profile: &a{profile} &8(applied by {by}, {age} ago)"
-  list-entry: "{marker}&f{profile} &8- &7{description}"
-  usage: "&7Apply with &e/lagxpert profile <name>&7, undo with &e/lagxpert profile revert"
-  unknown: "&cUnknown profile '&e{profile}&c'. Available: &f{available}"
-  auto-revert-notice: "&7This profile will auto-revert in &e{minutes} &7minute(s) unless re-applied."
-  unknown-keys: "&eNote: &7some keys in this profile were not recognised and were ignored: &f{keys}"
-
-# == /lagxpert diagnose Command & Diagnostics GUI ==
-diagnostics:
-  scanning: "&7Scanning loaded chunks to find what is causing lag..."
-  scan-in-progress: "&eA diagnostics scan is already running. Try again in a moment."
-  gui-unavailable: "&eYour client could not open the diagnostics screen. Showing the text report instead."
-  world-unavailable: "&cThat world is no longer loaded."
-  teleported: "&aTeleported to &f{world} &7at &f{x}, {y}, {z}&a."
-  no-report: "&7No diagnostics data yet. Run &e/lagxpert diagnose &7first."
-
-  # == Diagnostics GUI ==
-  # Every label in the diagnostics interface can be translated here.
-  # Any key you delete falls back to the built-in English text, so you can
-  # translate as much or as little as you want. /lagxpert reload applies changes.
-  #
-  # 'lore' keys are LISTS: add or remove lines freely, an empty string "" is a
-  # blank separator line. Keep lists at 10 lines or fewer, because Bedrock
-  # clients truncate longer tooltips.
-  gui:
-    # {color} is set automatically from the value, {state} is NORMAL/WARNING/...
-    state:
-      title: "{color}&lServer State: {state}"
-      lore:
-        - "&7How LagXpert currently classifies"
-        - "&7overall server health."
-        - ""
-        - "&7Emergency AI freeze: {ai_freeze}"
-        - "&7Blocking natural spawns: {block_spawns}"
-
-    # {tps} current, {tps_1m} {tps_5m} {tps_15m} averages, {avg_tick} ms
-    tps:
-      title: "{color}&lTPS: {tps}"
-      lore:
-        - "&7Ticks per second, target 20.00."
-        - ""
-        - "&71 min:  &f{tps_1m}"
-        - "&75 min:  &f{tps_5m}"
-        - "&715 min: &f{tps_15m}"
-        - ""
-        - "&7Avg tick: &f{avg_tick}"
-
-    # {percent} heap used, {used} and {max} in MB
-    memory:
-      title: "{color}&lMemory: {percent}"
-      lore:
-        - "&7Heap usage. Above 90% garbage"
-        - "&7collection alone can cause lag."
-        - ""
-        - "&7Used: &f{used} MB"
-        - "&7Max:  &f{max} MB"
-
-    # {count} total entities. The per-world breakdown is generated automatically.
-    entities:
-      title: "&e&lEntities: {count}"
-
-    diagnosis:
-      title: "&b&lDiagnosis"
-
-    # {health} factor, {mobs} {storage} {entities} {redstone} percentages
-    limits:
-      title: "{color}&lActive Limits"
-      lore:
-        - "&7Limits currently being enforced,"
-        - "&7as a percentage of your config."
-        - ""
-        - "&7Health factor: &f{health}"
-        - "&7Mobs: &f{mobs} &8| &7Storage: &f{storage}"
-        - "&7Entities: &f{entities} &8| &7Redstone: &f{redstone}"
-        - ""
-        - "{summary}"
-
-    # {count} problem chunks, {hint} resolves to 'hint' or 'none' below
-    hotspots:
-      title: "{color}&lProblem Chunks: {count}"
-      hint: "&eClick to see exactly where they are"
-      none: "&7Nothing to investigate."
-      lore:
-        - "&7Chunks ranked by how much"
-        - "&7pressure they are creating."
-        - ""
-        - "{hint}"
-
-    # {total} actions ever logged, {recent} in the last hour
-    actions:
-      title: "&6&lCorrective Actions"
-      lore:
-        - "&7What LagXpert has actually done,"
-        - "&7with timestamps."
-        - ""
-        - "&7Logged total: &f{total}"
-        - "&7Last hour: &f{recent}"
-        - ""
-        - "&eClick to view the audit trail"
-
-    # {snapshots} stored history snapshots
-    trends:
-      title: "&d&lHistory & Trends"
-      lore:
-        - "&7Long-term patterns: worst hour"
-        - "&7of the day, peak players, growth."
-        - ""
-        - "&7Snapshots stored: &f{snapshots}"
-        - ""
-        - "&eClick to view trends"
-
-    # Navigation buttons
-    back:
-      title: "&eBack"
-      lore:
-        - "&7Return to the previous screen"
-    close:
-      title: "&cClose"
-      lore:
-        - "&7Close this interface"
-    prev:
-      title: "&ePrevious Page"
-      lore:
-        - "&7Show the previous page"
-    next:
-      title: "&eNext Page"
-      lore:
-        - "&7Show the next page"
-    refresh:
-      title: "&aRefresh"
-      # {age} how old the current data is
-      age: "&7This data is &f{age} &7old."
-      lore:
-        - "&7Run a fresh scan of all loaded chunks."
-
-# == /lagxpert status Dashboard ==
-# All lines are customizable. Available placeholders are listed per key.
+# /lagxpert status
 status:
-  header: "&b&lLagXpert Status Dashboard"
-  separator: "&8&m------------------------------------------"
-  # {state} {state_color}
-  server-state: "&7Server State: {state_color}{state}"
-  # {tps} {tps_color}
-  tps: "&7TPS: {tps_color}{tps} &7/ 20.00"
-  # {percent} {used} {max} {mem_color}
-  memory: "&7Memory: {mem_color}{percent}% &7({used}MB / {max}MB)"
-  # {profile}
-  profile: "&7Active profile: &f{profile}"
-  limits-header: "&eLimits currently enforced:"
-  # {health}
-  limits-health: "  &7Health factor: &f{health}"
-  # {mobs} {storage} {entities} {redstone}
-  limits-values: "  &7Mobs &f{mobs} &8| &7Storage &f{storage} &8| &7Entities &f{entities} &8| &7Redstone &f{redstone}"
-  limits-throttling: "  &eLimits are being tightened because of current server load."
-  limits-normal: "  &aRunning at full configured limits."
-  emergency-header: "&eEmergency responses:"
-  # {spawns} {ai} {preloader} {redstone}
-  emergency-values: "  &7Block spawns &f{spawns} &8| &7AI frozen &f{ai} &8| &7Preloader &f{preloader} &8| &7Clocks &f{redstone}"
-  actions-header: "&eRecent actions:"
-  actions-none: "  &7No corrective actions recorded yet."
-  # {type} {count} {age}
-  actions-entry: "  &7\u2022 &f{type} &7({count}) &8{age} ago"
-  trends-header: "&ePerformance trends:"
-  # {snapshots} {peak_players}
-  trends-summary: "  &7Snapshots: &f{snapshots} &8| &7Peak players: &f{peak_players}"
-  # {hour} {tps}
-  trends-peak-hour: "  &7Worst hour: &f{hour}:00 &7(avg TPS &f{tps}&7)"
-  # {direction} {change}
-  trends-entities: "  &7Entity trend: &f{direction} &7({change}/hr)"
-  hint: "&7Run &e/lagxpert diagnose &7to see which chunks are responsible."
+  title: "&b&lServer status"
+  state: "&eOverload level: {state}, for {age}"
+  measures: "&eActive right now to relieve the server:"
+  no-measures: "&7No emergency measures are active. Your normal limits apply."
+  measure:
+    limits: " &7- limits lowered: mobs to &f{mobs}%&7, blocks to &f{blocks}%"
+    spawns: " &7- natural mob spawning is paused"
+    ai: " &7- mobs stand still"
+    redstone: " &7- fast redstone clocks are paused"
+    simulation: " &7- simulation distance lowered to &f{distance}"
+  modules: "&7Active modules: &f{modules}"
+  actions: "&eLast actions:"
+  no-actions: "&7LagXpert has not had to do anything since the start."
+  action: " &7- {what} &8({age} ago)"
+  slowest-hour: "&7Slowest hour of the day so far: &f{hour}:00&7, {tps} TPS on average."
+  next-step: "&7Find the cause: [/lagxpert diagnose]"
 
-# == /lagxpert inspect Command ==
+# /lagxpert emergency
+emergency:
+  disabled: "&7Automatic relief is off (emergency-controller.yml, enabled)."
+  force-normal-disabled: "&cNot allowed: emergency-controller.yml, allow-force-normal is false."
+  hint: "&7End it early with [/lagxpert emergency force-normal]"
+  state:
+    normal: "&aNo overload. &7LagXpert steps in by itself when TPS or memory get bad."
+    warning: "&eWARNING for {age}: the server is slowing down, light measures are active."
+    critical: "&cCRITICAL for {age}: the server is lagging, stronger measures are active."
+    emergency: "&4EMERGENCY for {age}: all measures are active."
+
+# /lagxpert profile
+profile:
+  title: "&b&lProfiles &7- settings for several files at once"
+  own-settings: "&7No profile is active: your own settings apply."
+  active-permanently: "&aActive profile: {name} &7(by {by}, {age} ago)"
+  active-temporarily: "&aActive profile: {name} &7(by {by}, undone in {minutes} min)"
+  entry: " [/lagxpert profile {name}] &7{description}"
+  how-to: "&7Only for a while: [/lagxpert profile <name> <minutes>]&7. Undo: [/lagxpert profile revert]"
+  not-found: "&cThere is no profile '{name}'. Available: &f{names}"
+  bad-minutes: "&c'{value}' is not a number of minutes. Example: &f/lagxpert profile performance 60"
+  empty: "&cThe profile '{name}' in profiles.yml contains no usable settings."
+  applied: "&aProfile '{name}' is active ({count} settings). &7It stays until you change it; undo with &f/lagxpert profile revert"
+  applied-temporarily: "&aProfile '{name}' is active ({count} settings) &7and is undone in {minutes} min."
+  none-active: "&7No profile is active, so there is nothing to undo."
+  reverted: "&aProfile '{name}' undone: {count} settings are back to your own values."
+  reverted-kept: "&aProfile '{name}' undone: {count} settings are back. &7{kept} that you changed yourself since then were kept."
+  broken-file: "&cNothing was changed, because {file} has a mistake: {problem}"
+  not-saved: "&cThe files could not be written: {problem}"
+
+# /lagxpert inspect and /chunkstatus
 inspect:
-  usage: "&eUsage: /lagxpert inspect <x> <z> [optional_world_name]"
-  invalid-coords: "&cInvalid coordinates. X and Z must be numbers."
-  world-not-found: "&cWorld '{world_name}' not found."
-  chunk-not-loaded: "&cChunk [{chunk_x},{chunk_z}] in '{world_name}' is not loaded."
-  header: "&6Inspecting Chunk &e[{chunk_x},{chunk_z}] &6in world &e{world_name}"
-  line:
-    entities: "&7Living Entities: &e{entities}"
-    hoppers: "&7Hoppers: &e{hoppers}"
-    chests: "&7Chests (Chests/Trapped): &e{chests}"
-    furnaces: "&7Furnaces (Furnace/Blast/Smoker): &e{furnaces}"
-    shulker_boxes: "&7Shulker Boxes: &e{shulker_boxes}"
-    barrels: "&7Barrels: &e{barrels}"
-    dispensers_droppers: "&7Dispensers/Droppers: &e{dispensers_droppers}"
+  title: "&b&lChunk {x}, {z} &7in {world} (around x {bx}, z {bz})"
+  empty: "&7Nothing in here that has a limit."
+  line-fine: "&7{name}: &a{used}&7 of {limit}"
+  line-near: "&7{name}: &e{used}&7 of {limit}"
+  line-over: "&7{name}: &c{used}&7 of {limit}"
+  line-no-limit: "&7{name}: &f{used}&7, no limit"
+  mob-types: " &8({types})"
+  items: "&7Items on the ground: &f{count}"
+  over-limit: "&7Red means over the limit. Existing blocks are never removed, only new ones refused."
+  how-to: "&7Use [/lagxpert inspect <chunkX> <chunkZ> <world>]&7. A chunk number is the block coordinate divided by 16."
+  how-to-console: "&7From the console, use &f/lagxpert inspect <chunkX> <chunkZ> <world>"
+  unknown-world: "&cThere is no world '{world}'. Loaded worlds: &f{worlds}"
+  not-loaded: "&7Chunk {x}, {z} in {world} is not loaded, so it causes no lag right now."
 
-# == /chunkstatus Command (legacy keys, kept for compatibility) ==
-# The /chunkstatus display is now fully customizable below in the 'chunkstatus:' section near the end of this file.
+teleport:
+  usage: "&7Use [/lagxpert tp <chunkX> <chunkZ> <world>]"
+  done: "&aYou are now in chunk {x}, {z} in {world}."
+  no-safe-spot: "&eNo safe place to stand there. Go to x {bx}, z {bz} in {world}, or try again in creative mode."
 
-# == /clearitems Command ==
-clearitems:
-  world-not-found: "&cWorld '{world}' not found."
-  removed-sender: "&aYou have cleared &e{count} &aitem(s) from &f{world_or_all}&a."
-  broadcast: "&7[&cItemClear&7] &e{player} &7cleared &c{count} &7item(s) from &f{world_or_all}&7."
-  usage: "&cInvalid command. Usage: &e/clearitems [all | <world_name>]"
+# /lagxpert optimize
+optimize:
+  start: "&7Cleaning up everything your settings allow..."
+  already-running: "&eA cleanup is already running. Please wait for its result."
+  removed: " &7- {what}: &a{count}"
+  nothing: " &7- {what}: &fnothing to do"
+  module-off: " &7- {what}: &8switched off in config.yml"
+  chunks-later: " &7- unused chunks: &funloading, this takes about 15 seconds"
+  steps:
+    mobs: "surplus mobs removed"
+    entities: "broken or abandoned entities removed"
+    items: "dropped items removed"
+    chunks: "unused chunks unloaded"
+  finished: "&aDone in {seconds} s: {removed} objects removed. &7The effect on TPS follows in a minute."
+  finished-nothing: "&7Done. There was nothing to clean up, so the cause is something else: [/lagxpert diagnose]"
+  follow-up: "&7One minute after the cleanup: TPS &f{before} &7-> &f{after}"
+  still-slow: "&eStill slow. Find the cause with [/lagxpert diagnose]"
 
-# == GUI System Messages ==
+# /lagxpert tps
+tps:
+  title: "&b&lMeasurements"
+  averages: "&7TPS: now {now}&7, 1 min {short}&7, 5 min {medium}&7, 15 min {long} &8(20 is perfect)"
+  tick-time: "&7Work per tick: &f{mspt} ms &8(lag starts above 50)"
+  memory: "&7Memory in use after cleanup: &f{percent}%"
+  memory-heap: "&7Including garbage: &f{used} of {max} MB &8(a high value here is normal)"
+  memory-good: "&aThere is enough memory."
+  memory-warning: "&eMemory is getting tight. Consider a higher -Xmx in the start command."
+  memory-critical: "&cToo little memory. Raise -Xmx in the start command, or look for a plugin that leaks."
+  chunks: "&7Loaded chunks: &f{chunks} &7({rate} loaded in the last minute)"
+  chunks-world: " &7- {world}: &f{chunks} &7chunks, {players} players"
+  freezes: "&7Freezes in the last 10 minutes: &f{count}"
+  spikes: "&7Recorded freezes: &f{count}"
+  spike: " &7- {age} min ago, &f{duration} ms&7: {cause}"
+  no-spikes: "&aNo freezes recorded."
+  history: "&7TPS over time:"
+  history-line: " &7- last {hours} h: average {average}&7, lowest {lowest}"
+  no-history: "&7No history yet. It fills while the server runs."
+  reset: "&aMeasurements reset."
+  unknown: "&cThere is no '{topic}'. Try: &f{topics}"
+  monitoring-off: "&eNothing is being measured. Set modules.monitoring to true in config.yml, then /lagxpert reload."
+
+# /lagxpert diagnose. Each cause has a title, its meaning and what to do about it.
+diagnose:
+  scanning: "&7Counting what is in the loaded chunks..."
+  header: "&b&lDiagnosis"
+  summary: "&7Checked &f{chunks} &7chunks: &f{mobs} &7mobs, &f{items} &7dropped items, &f{players} &7players."
+  finding-critical: "&c{number}. {title}"
+  finding-warning: "&e{number}. {title}"
+  finding-info: "&b{number}. {title}"
+  finding-meaning: "   &7{text}"
+  place: "   &f{world} &7x {bx}, z {bz}: {contents} [/lagxpert tp {x} {z} {world}]"
+  place-items: "{count} items on the ground"
+  place-redstone: "{rate} redstone changes per second"
+  more-places: "   &8... and {count} more chunks"
+  advice-line: "   &a> &7{text}"
+
+  nothing:
+    title: "Nothing unusual"
+    meaning: "No chunk is over its limits, and nothing here slows the server down."
+    advice:
+      - "If players still complain, their connection or their own computer is a likely cause."
+  monitoring-off:
+    title: "Nothing is being measured"
+    meaning: "Without the monitoring module LagXpert cannot tell whether the server lags, and automatic relief does not work."
+    advice:
+      - "Set modules.monitoring to true in config.yml, then [/lagxpert reload]"
+  memory:
+    title: "Too little memory ({memory}% in use after cleanup)"
+    meaning: "Java has to clean up constantly, which freezes the server. Removing mobs hardly helps here."
+    advice:
+      - "Give the server more memory: it may use {max} MB now (-Xmx in the start command)."
+      - "If memory fills up again after every restart, a plugin leaks. &f/spark heapsummary &7shows which."
+  mob-chunks:
+    title: "{chunks} chunks have too many mobs"
+    meaning: "The fullest has {worst} (limit {limit}): {types}. Crowded mobs cost far more than spread out ones."
+    advice:
+      - "Remove the {surplus} surplus mobs: [/lagxpert optimize]&7. Named, tamed and protected mobs stay."
+      - "Are these farms you want to keep? Raise limits.mobs-per-chunk in mobs.yml."
+  hopper-chunks:
+    title: "{chunks} chunks have too many hoppers"
+    meaning: "The fullest has {worst} (limit {limit}). A hopper looks for items all the time, even when nothing moves."
+    advice:
+      - "LagXpert only refuses new hoppers. Visit the place and ask the owner to reduce them."
+      - "A composter or any container on top of a hopper makes it much cheaper."
+      - "Raise ticks-per.hopper-check from 1 to 8 in spigot.yml."
+  many-mobs:
+    title: "Many mobs across the map ({mobs})"
+    meaning: "No single chunk stands out, but all of them together cost time. {players} players are online."
+    advice:
+      - "Lower spawn-limits.monsters in bukkit.yml, for example from 70 to 40."
+      - "Or lower the limit per chunk everywhere: [/lagxpert profile]"
+  villagers:
+    title: "{count} villagers are loaded"
+    meaning: "Villagers are the most expensive mobs: they search for beds, workstations and each other."
+    advice:
+      - "Ask owners of trading halls to keep only the villagers they use, each closed in on one block."
+      - "LagXpert never removes villagers by default (protected in mobs.yml)."
+  many-hoppers:
+    title: "{count} hoppers are loaded"
+    meaning: "They are spread out, so no chunk is over its limit, but together they cost time."
+    advice:
+      - "Lower limits.hoppers-per-chunk in storage.yml to slow the growth."
+      - "Raise ticks-per.hopper-check from 1 to 8 in spigot.yml."
+  items:
+    title: "{count} items lie on the ground"
+    meaning: "Usually a farm without a working collection system, or a big explosion."
+    advice:
+      - "Remove them now: [/clearitems all]"
+      - "Clean more often: item-cleaner.interval-ticks in itemcleaner.yml."
+  items-cleaner-off:
+    title: "{count} items lie on the ground"
+    meaning: "The item cleaner is switched off, so they stay until they disappear by themselves after 5 minutes."
+    advice:
+      - "Remove them now: [/clearitems all]"
+      - "Or switch it on: modules.item-cleaner in config.yml."
+  chunks-without-players:
+    title: "{chunks} chunks are loaded, but {players} players only need about {expected}"
+    meaning: "Something keeps chunks loaded where nobody is: forced chunks, chunk loaders, or a plugin such as a map or world generator."
+    advice:
+      - "List the forced chunks of a world with &f/forceload query"
+      - "See which worlds are affected: [/lagxpert tps chunks]"
+      - "Is a world being pre-generated right now? Then this is normal and ends by itself."
+  many-chunks:
+    title: "{chunks} chunks are loaded"
+    meaning: "Every loaded chunk needs memory and time. This follows from the view distance ({view}) and {players} players."
+    advice:
+      - "Lower view-distance in server.properties. 6 to 8 is enough for most servers."
+      - "Since 1.18, simulation-distance matters even more: 4 to 6 is a good value."
+  redstone-now:
+    title: "{chunks} chunks have very busy redstone right now"
+    meaning: "The busiest changes {rate} times per second. Every change makes the server update the blocks around it."
+    advice:
+      - "Visit the place: usually a clock that nobody needs, or a big sorting system."
+      - "What LagXpert does about it is set in redstone.yml, control.action."
+  redstone:
+    title: "Fast redstone was noticed {count} times in the last hour"
+    meaning: "Clocks that switch many times per second never stop working, even with nobody around."
+    advice:
+      - "The places are listed under the last actions: [/lagxpert status]"
+      - "What LagXpert does about them is set in redstone.yml."
+  other-limits:
+    title: "{chunks} chunks are over other limits"
+    meaning: "Affected: {what}. These rarely cause lag by themselves. Blocks that already exist are never removed."
+    advice:
+      - "Nothing urgent. Adjust the limits in storage.yml if they do not fit your players."
+  freezes:
+    title: "The server froze {count} times in the last 10 minutes"
+    meaning: "Latest cause: {cause}."
+    advice:
+      - "All recorded freezes: [/lagxpert tps lagspikes]"
+      - "A freeze at the same time every few minutes is often a backup or a plugin saving its data."
+  freezes-memory:
+    title: "Memory cleanup froze the server {count} times in the last 10 minutes"
+    meaning: "Java stopped the server to free memory."
+    advice:
+      - "Use the recommended start flags (search for 'Aikar flags') and give the server more memory."
+  unexplained:
+    title: "The cause is something LagXpert cannot see"
+    meaning: "TPS is {tps}, but mobs, items, hoppers and chunks are all at normal levels. Most likely a plugin, a datapack or a slow host."
+    advice:
+      - "Run &f/spark profiler start --timeout 120 &7and open the link: it names the plugin."
+      - "Paper includes spark since 1.21. Otherwise get it from spark.lucko.me."
+
+# /lagxpert gui
 gui:
-  opened: "&aConfiguration GUI opened successfully!"
-  closed: "&7Configuration GUI closed."
-  already-open: "&cYou already have a GUI open. Close it first before opening another."
-  server-busy: "&cThe server is currently busy. Too many GUI sessions are active. Please try again later."
-  session-expired: "&cYour GUI session has expired due to inactivity."
-  system-not-initialized: "&cThe GUI system is not properly initialized. Please contact an administrator."
-  no-gui-open: "&cYou don't have any GUI open to close."
-  feature-coming-soon: "&eThis feature is coming soon! Stay tuned for updates."
-  pending-change: "&ePending change: &f{setting} &e→ &a{value}&e. Use Save & Close to apply."
-  module-toggled: "&e{module} module &f{status}&e. Use Save & Close to apply changes."
-  changes-saved: "&aSuccessfully saved &e{count} &aconfiguration change(s)!"
-  no-changes: "&7No pending changes to save."
-  reload-success: "&aGUI system configurations reloaded successfully!"
-  reload-failed: "&cFailed to reload GUI system configurations. Check console for errors."
+  title: "&8LagXpert"
+  console: "&7The menu needs a player. From the console: [/lagxpert help]"
+  back: "&eBack"
+  close: "&cClose"
+  save-failed: "&c{file} could not be saved. It may contain a mistake; see the console."
+  save: "&aSave: {old} -> {new}"
+  value: "&fNow: {value}"
+  value-unlimited: "&fNow: no limit"
+  tap-to-change: "&eTap to change"
+  module-on: "&aOn. &eTap to switch off."
+  module-off: "&cOff. &eTap to switch on."
+  units:
+    minutes: "min"
+    seconds: "s"
+  confirm:
+    title: "&8Are you sure?"
+    accept: "&aYes, do it"
 
-# == Limit Alerts (Used by Listeners and Tasks) ==
-# Each message has a 'full' version (for chat) and a 'short' version (for action bar).
+  diagnose:
+    name: "&bWhat causes lag?"
+    info:
+      - "&7Checks all loaded chunks and explains what to do."
+  optimize:
+    name: "&6Clean up now"
+    info:
+      - "&7Removes surplus mobs, junk entities and dropped items, and unloads unused chunks."
+      - "&7Named, tamed and protected mobs stay."
+  profiles:
+    name: "&dProfiles"
+    info:
+      - "&7Ready-made settings for your kind of server, with undo."
+  modules:
+    name: "&aModules"
+    info:
+      - "&7Switch whole functions on or off."
+  limits:
+    name: "&eLimits per chunk"
+    info:
+      - "&7How many mobs, hoppers, chests... one chunk may hold."
+    help:
+      - "&7One chunk is 16 x 16 blocks. Players cannot place more than this."
+      - "&7Blocks that already exist are never removed."
+  timers:
+    name: "&eTimers"
+    info:
+      - "&7How often LagXpert cleans up and warns."
+  reload:
+    name: "&fReload files"
+    info:
+      - "&7Applies changes made in the files."
+
+  profile-active: "&aActive"
+  profile-revert: "&eUndo the profile"
+  profile-revert-info:
+    - "&7Puts your own settings back."
+
+  module-names:
+    mobs: "Mob limit"
+    storage: "Block limits"
+    redstone: "Redstone control"
+    alerts: "Messages to players"
+    auto-chunk-scan: "Regular chunk check"
+    item-cleaner: "Item cleaner"
+    entity-cleanup: "Entity cleanup"
+    monitoring: "Monitoring"
+    chunk-management: "Chunk management"
+    auto-mob-removal: "Surplus mob removal"
+  module-info:
+    mobs:
+      - "&7Stops new mobs in chunks that are full."
+    storage:
+      - "&7Limits hoppers, chests, furnaces, pistons, TNT and more per chunk."
+    redstone:
+      - "&7Finds redstone clocks that run too fast."
+    alerts:
+      - "&7Tells players why something was refused."
+    auto-chunk-scan:
+      - "&7Looks for overloaded chunks and tells staff nearby."
+    item-cleaner:
+      - "&7Removes dropped items on a timer. Players can get theirs back with /abyss."
+    entity-cleanup:
+      - "&7Removes broken, duplicated and abandoned entities."
+    monitoring:
+      - "&7Measures TPS and memory. Automatic relief needs it."
+    chunk-management:
+      - "&7Unloads chunks nobody uses and loads chunks ahead of players."
+    auto-mob-removal:
+      - "&7Removes mobs above the limit. Named, tamed and protected mobs stay."
+
+  settings:
+    item-cleaner-interval:
+      name: "&fClear dropped items every"
+      info:
+        - "&7Shorter means less lag from farms, but more lost items."
+    item-cleaner-warning:
+      name: "&fWarn before clearing"
+      info:
+        - "&7How long before the cleanup players are warned."
+    entity-cleanup-interval:
+      name: "&fClean up entities every"
+      info:
+        - "&7Broken, duplicated and abandoned entities."
+    max-entities:
+      name: "&fMost entities per chunk"
+      info:
+        - "&7Counts everything: mobs, items, boats, arrows..."
+    chunk-unload:
+      name: "&fUnload unused chunks after"
+      info:
+        - "&7Time without any activity in the chunk."
+    chunk-scan-interval:
+      name: "&fCheck chunks every"
+      info:
+        - "&7How often overloaded chunks are looked for."
+    alert-cooldown:
+      name: "&fRepeat a message after"
+      info:
+        - "&7Players see the same warning again after this time."
+
+  diagnosis:
+    title: "&8Diagnosis"
+    tap-for-places: "&eTap to see where"
+    tap-for-chat: "&eTap for the commands in chat"
+    rescan: "&aCheck again"
+    busiest-chunks: "&eBusiest chunks"
+    to-chat: "&fShow everything in chat"
+    places-title: "&8Chunks"
+    place: "&f{world}: x {bx}, z {bz}"
+    previous-page: "&ePage {page} of {pages}"
+    next-page: "&ePage {page} of {pages}"
+    chunk-title: "&8Chunk {x}, {z}"
+    teleport: "&bTeleport there"
+    recount: "&aCount again"
+    trim: "&6Remove surplus mobs here"
+    trim-info:
+      - "&7Down to the limit. Named, tamed and protected mobs stay."
+    trimmed: "&aRemoved {count} mobs from this chunk."
+    trimmed-none: "&7Nothing was removed: the remaining mobs are protected, or removal is switched off."
+
+# /clearitems
+clearitems:
+  world-not-found: "&cThere is no world '{world}'."
+  usage: "&cUse &f/clearitems all &cor &f/clearitems <world>"
+  removed-sender: "&aRemoved &f{count} &aitems from &f{world_or_all}&a."
+  nothing: "&7There was nothing to remove in &f{world_or_all}&7."
+  all-worlds: "all worlds"
+  kept: "&7{count} items were left alone: just dropped, excluded, valuable or protected."
+  broadcast: "&e{player} &7removed &f{count} &7dropped items from &f{world_or_all}&7."
+
+# /abyss (more texts in itemcleaner.yml)
+abyss:
+  disabled: "&cItem recovery is turned off on this server."
+  other-world: "&7{count} more items can only be recovered in the world where they were dropped."
+
+abilities:
+  elytra-limited: "&eElytra speed is limited so the server can keep up."
+  riptide-disabled: "&cRiptide is disabled on this server."
+
+# Shown when a limit stops a player. 'full' is used in chat, 'short' on the action bar.
+# {used} blocks in the chunk, {max} the limit.
 limits:
   mobs:
-    full: "&cMob limit reached in this chunk!"
-    short: "&cMob limit reached!"
+    full: "&cThis chunk is full of mobs. Go to another chunk or reduce the ones here."
+    short: "&cToo many mobs in this chunk"
   hopper:
-    full: "&cHopper limit reached in this chunk!"
-    short: "&cHopper limit reached!"
+    full: "&cThis chunk already has {max} hoppers, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} hoppers per chunk"
   chest:
-    full: "&cChest limit reached in this chunk!"
-    short: "&cChest limit reached!"
+    full: "&cThis chunk already has {max} chests, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} chests per chunk"
   furnace:
-    full: "&cFurnace limit reached in this chunk!"
-    short: "&cFurnace limit reached!"
+    full: "&cThis chunk already has {max} furnaces, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} furnaces per chunk"
   blast_furnace:
-    full: "&cBlast furnace limit reached in this chunk!"
-    short: "&cBlast furnace limit reached!"
+    full: "&cThis chunk already has {max} blast furnaces, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} blast furnaces per chunk"
   smoker:
-    full: "&cSmoker limit reached in this chunk!"
-    short: "&cSmoker limit reached!"
+    full: "&cThis chunk already has {max} smokers, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} smokers per chunk"
   barrel:
-    full: "&cBarrel limit reached in this chunk!"
-    short: "&cBarrel limit reached!"
+    full: "&cThis chunk already has {max} barrels, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} barrels per chunk"
   dropper:
-    full: "&cDropper limit reached in this chunk!"
-    short: "&cDropper limit reached!"
+    full: "&cThis chunk already has {max} droppers, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} droppers per chunk"
   dispenser:
-    full: "&cDispenser limit reached in this chunk!"
-    short: "&cDispenser limit reached!"
+    full: "&cThis chunk already has {max} dispensers, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} dispensers per chunk"
   shulker_box:
-    full: "&cShulker box limit reached in this chunk!"
-    short: "&cShulker box limit reached!"
+    full: "&cThis chunk already has {max} shulker boxes, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} shulker boxes per chunk"
   tnt:
-    full: "&cTNT limit reached in this chunk!"
-    short: "&cTNT limit reached!"
+    full: "&cThis chunk already has {max} TNT, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} TNT per chunk"
   piston:
-    full: "&cPiston limit reached in this chunk!"
-    short: "&cPiston limit reached!"
+    full: "&cThis chunk already has {max} pistons, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} pistons per chunk"
   observer:
-    full: "&cObserver limit reached in this chunk!"
-    short: "&cObserver limit reached!"
-  redstone:
-    full: "&cRedstone component forcibly disabled (lag prevention)."
-    short: "&cRedstone disabled (lag prevention)"
+    full: "&cThis chunk already has {max} observers, the most allowed. Build the next one 16 blocks away."
+    short: "&cOnly {max} observers per chunk"
   near-limit:
-    full: "&e[!] Warning: Chunk is nearing its limit for &f{type}&e (&f{used}&7/&f{max}&e)."
-    short: "&e{type} near limit: &f{used}&7/&f{max}"
+    full: "&eThis chunk is nearly full: {type} {used} of {max}."
+    short: "&e{type}: {used} of {max}"
+  # The limit is lower than usual because the server is overloaded. {limit} now, {max} normally.
+  temporary: "&cServer overloaded: only {limit} {type} per chunk for now (normally {max})"
+  minecarts-per-chunk: "&cOnly {limit} minecarts per chunk"
+  boats-per-chunk: "&cOnly {limit} boats per chunk"
+  redstone-busy: "&eBusy redstone at &f{x} {y} {z}&e: &f{rate}&e changes per second."
+  redstone-throttled: "&eFast redstone at &f{x} {y} {z}&e is paused for &f{seconds}&e s ({rate} changes per second). Nothing was removed."
+  redstone-broken: "&eFast redstone at &f{x} {y} {z}&e was stopped: &f{count}&e parts were broken and dropped."
 
-# == AutoChunkScanTask Messages ==
+# Messages to staff.
 alerts:
   chunk-scan:
-    # Placeholders: {chunk_x} {chunk_z} {world} {details} {block_x} {block_z}
-    # {block_x}/{block_z} are the block coordinates at the centre of the chunk.
-    # Use those to travel there: chunk coordinates are not block coordinates, so
-    # standing at "chunk -4022, -1487" is not the same as being in that chunk.
-    overloaded-summary: "&cChunk [{chunk_x},{chunk_z}] in '{world}' is overloaded: &e{details} &7(go to &f{block_x}, {block_z}&7 - inspect with &f/lagxpert inspect {chunk_x} {chunk_z} {world}&7)"
-
-  # == Performance Monitoring Alert Messages ==
+    overloaded-summary: "&eOverloaded chunk in {world} around x {block_x}, z {block_z}: &f{details}&e. Details: &f/lagxpert inspect {chunk_x} {chunk_z} {world}"
   messages:
-    # TPS Alert Messages
-    tps-critical: "&c[CRITICAL] &fServer TPS is critically low: &c{tps}&f/20.00! Immediate attention required!"
-    tps-warning: "&e[WARNING] &fServer TPS is below normal: &e{tps}&f/20.00. Performance degraded."
-    tps-recovery: "&a[RECOVERY] &fServer TPS has recovered: &a{tps}&f/20.00. Performance restored."
-
-    # Memory Alert Messages
-    memory-critical: "&c[CRITICAL] &fMemory usage is critically high: &c{usage}%&f! Server may crash soon!"
-    memory-warning: "&e[WARNING] &fMemory usage is high: &e{usage}%&f. Consider restarting or optimizing."
-    memory-recovery: "&a[RECOVERY] &fMemory usage has returned to normal: &a{usage}%&f."
-
-    # Lag Spike Alert Messages
-    lag-spike: "&c[LAG SPIKE] &fDetected lag spike: &c{tick_time}ms&f tick duration"
-
-    # Emergency Controller Messages
+    tps-warning: "&eThe server is slowing down: {tps} TPS. Find the cause with &f/lagxpert diagnose"
+    tps-critical: "&cThe server is lagging badly: {tps} TPS. Find the cause with &f/lagxpert diagnose"
+    tps-recovery: "&aThe server is back to normal: {tps} TPS."
+    memory-warning: "&eMemory is getting tight: {usage}% is still in use after cleanup. More: &f/lagxpert tps memory"
+    memory-critical: "&cAlmost no memory left: {usage}% is still in use after cleanup. Plan a restart, and give the server more memory."
+    memory-recovery: "&aThere is enough memory again ({usage}% in use)."
+    chunks-loaded: "&e{chunks} chunks are loaded (warning from {limit}). Check why with &f/lagxpert diagnose"
+    chunk-rate: "&e{rate} chunks were loaded in one minute (warning from {limit}). Usually fast travel or world generation."
+    lag-spike: "&eThe server froze for {duration} ms ({count} in a row). Cause: {cause}"
+    daily-report: "Last 24 hours: {tps} TPS on average, {lowest} at worst. Removed {mobs} surplus mobs, {items} dropped items and {entities} junk entities. Unloaded {chunks} unused chunks. Handled {clocks} redstone clocks."
     emergency-controller:
-      warning-activated: "&e[LagXpert] &7Server performance is degrading. &eLight optimizations active."
-      critical-activated: "&c[LagXpert] &7Critical performance detected! &cEmergency optimizations active."
-      emergency-activated: "&4[LagXpert] &7Severe performance crisis! &4Extreme measures in effect."
-      recovery-activated: "&a[LagXpert] &7Server performance has recovered. &aAll restrictions lifted."
-      force-normal: "&a[LagXpert] &7Emergency state manually cleared by administrator."
+      warning-activated: "&eThe server is slowing down ({tps} TPS, memory {memory}%). Light relief is active. See &f/lagxpert status"
+      critical-activated: "&cThe server is lagging ({tps} TPS, memory {memory}%). Stronger relief is active. See &f/lagxpert status"
+      emergency-activated: "&4The server is overloaded ({tps} TPS, memory {memory}%). All relief measures are active. See &f/lagxpert status"
+      recovery-activated: "&aThe server has recovered ({tps} TPS). All temporary measures are lifted."
+      force-normal: "&aEmergency measures lifted. They return if the server is still overloaded."
 
-# == Custom Translations for Block & Entity Names ==
-# These names appear in /chunkstatus, /lagxpert inspect, scan alerts, and near-limit warnings.
-# Translate them to match your server's language.
+# Names used in the texts above.
 translations:
   mobs: "Mobs"
   hoppers: "Hoppers"
   chests: "Chests"
-  trapped_chests: "Trapped Chests"
+  barrels: "Barrels"
+  shulker_boxes: "Shulker boxes"
   furnaces: "Furnaces"
-  blast_furnaces: "Blast Furnaces"
+  blast_furnaces: "Blast furnaces"
   smokers: "Smokers"
-  shulker_boxes: "Shulker Boxes"
   droppers: "Droppers"
   dispensers: "Dispensers"
-  barrels: "Barrels"
-  observers: "Observers"
   pistons: "Pistons"
+  observers: "Observers"
   tnt: "TNT"
-
-# == /chunkstatus Command Display ==
-# Fully customizable lines for /chunkstatus output.
-# Only lines with count > 0 are shown. Use {count} for the block/entity count.
-chunkstatus:
-  header: "&8&m--------------------------------------------------"
-  title: "&b&lChunk Status &8| &7Chunk &e[{chunk_x}, {chunk_z}]&7 ({world})"
-  line-mobs: "&f• &a{name}: &e{count}"
-  line-hoppers: "&f• &a{name}: &e{count}"
-  line-chests: "&f• &a{name}: &e{count}"
-  line-furnaces: "&f• &a{name}: &e{count}"
-  line-blast_furnaces: "&f• &a{name}: &e{count}"
-  line-smokers: "&f• &a{name}: &e{count}"
-  line-shulker_boxes: "&f• &a{name}: &e{count}"
-  line-droppers: "&f• &a{name}: &e{count}"
-  line-dispensers: "&f• &a{name}: &e{count}"
-  line-barrels: "&f• &a{name}: &e{count}"
-  line-observers: "&f• &a{name}: &e{count}"
-  line-pistons: "&f• &a{name}: &e{count}"
-  line-tnt: "&f• &a{name}: &e{count}"
-  footer: "&8&m--------------------------------------------------"
-
-# == /lagxpert chunkload Redirect Message ==
-chunkload:
-  use-chunkstatus-command: "&ePlease use the standalone command: &b/chunkstatus &eto view chunk information."

@@ -1,686 +1,682 @@
 package me.koyere.lagxpert.system;
 
 import me.koyere.lagxpert.LagXpert;
+import me.koyere.lagxpert.api.events.ChunkOverloadEvent;
+import me.koyere.lagxpert.cache.ChunkDataCache.ChunkKey;
+import me.koyere.lagxpert.config.YamlFiles;
+import me.koyere.lagxpert.monitoring.TPSMonitor;
+import me.koyere.lagxpert.utils.ChunkBlockCounter;
 import me.koyere.lagxpert.utils.ConfigManager;
+import me.koyere.lagxpert.utils.MessageManager;
+import me.koyere.lagxpert.utils.PlatformDetector;
+import me.koyere.lagxpert.utils.SchedulerWrapper;
+import me.koyere.lagxpert.utils.ServerCompat;
+import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.Block;
-import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Powerable;
+import org.bukkit.block.data.type.Repeater;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.entity.Player;
+import org.bukkit.scheduler.BukkitTask;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Advanced redstone circuit tracking system that monitors redstone activity,
- * detects clock circuits, analyzes pulse frequencies, and manages automatic shutdowns
- * with configurable grace periods and whitelisting capabilities.
+ * Finds chunks whose redstone changes so often that it costs tick time, and calms them.
+ *
+ * Every chunk has a counter of redstone changes. Only when a chunk is busy enough to
+ * matter are its single parts watched for one window, to learn which ones toggle fast.
+ * Those parts are then kept from switching on for some seconds. Nothing is destroyed,
+ * and doors, levers and slow signals in the same chunk keep working.
+ *
+ * Steady redstone (a lamp that is simply on) never changes and so is never touched.
+ *
+ * Threads: redstone events of a chunk always arrive on the thread that owns it, so the
+ * mutable state of {@link Activity} needs no locking. Fields other threads read are volatile.
  */
-public class RedstoneCircuitTracker {
+public final class RedstoneCircuitTracker {
 
-    // Circuit tracking data structures
-    private static final Map<String, RedstoneCircuit> activeCircuits = new ConcurrentHashMap<>();
-    private static final Map<String, Long> lastActivityTime = new ConcurrentHashMap<>();
-    private static final Map<String, AtomicInteger> pulseCounters = new ConcurrentHashMap<>();
-    private static final Set<String> whitelistedCircuits = ConcurrentHashMap.newKeySet();
+    private enum Action { THROTTLE, BREAK, NOTIFY }
 
-    // Configuration constants (loaded from redstone.yml, defaults shown)
-    private static long circuitTimeoutMs = 60000;
-    private static long pulseMeasurementWindowMs = 10000;
-    private static int maxPulsesPerWindow = 200;
-    private static long cleanupIntervalTicks = 1200L;
-    private static int maxCircuitSize = 200;
-    private static int maxBreaksPerShutdown = 50;
-    private static int escalateThreshold = 3;
-    private static boolean floodFillEnabled = true;
+    private static final long HEARTBEAT_TICKS = 20L;
+    private static final long FORGET_AFTER_MS = 10 * 60_000L;
+    /** A chunk held again within this time counts as a repeat offender. */
+    private static final long REPEAT_WINDOW_MS = 5 * 60_000L;
+    private static final long EXEMPT_MS = 60_000L;
+    private static final long NOTIFY_INTERVAL_MS = 5 * 60_000L;
+    private static final long LATE_RELEASE_MS = 60_000L;
 
-    // Per-circuit-type durations and grace periods (milliseconds)
-    private static long maxDurationContinuous = 300000L;
-    private static long maxDurationComplex = 600000L;
-    private static long maxDurationPulse = 60000L;
-    private static long maxDurationDefault = 180000L;
-    private static long gracePeriodClock = 10000L;
-    private static long gracePeriodContinuous = 30000L;
-    private static long gracePeriodComplex = 60000L;
-    private static long gracePeriodDefault = 20000L;
+    private static final int MAX_WATCHED_PARTS = 4096;
+    private static final int MAX_RESTARTED_PARTS = 512;
+    private static final int RESTARTS_PER_TICK = 64;
 
-    // Detection parameters
-    private static int nearbyRepeaterRadius = 3;
-    private static int complexPatternRadiusXZ = 2;
-    private static int complexPatternRadiusY = 1;
-    private static int complexPatternThreshold = 5;
+    private static final BlockFace[] FACES = {BlockFace.UP, BlockFace.NORTH, BlockFace.SOUTH,
+            BlockFace.EAST, BlockFace.WEST, BlockFace.DOWN};
 
-    /**
-     * Represents a tracked redstone circuit with its properties and activity data.
-     */
-    public static class RedstoneCircuit {
-        private final String circuitId;
-        private final Location primaryLocation;
-        private final CircuitType type;
-        private final long creationTime;
-        private volatile long lastActivityTime;
-        private volatile int totalPulses;
-        private volatile boolean isWhitelisted;
-        private volatile boolean isScheduledForShutdown;
-        private volatile long graceEndTime;
+    private static final Map<ChunkKey, Activity> CHUNKS = new ConcurrentHashMap<>();
+    private static final AtomicLong INTERVENTIONS = new AtomicLong();
 
-        public RedstoneCircuit(String circuitId, Location primaryLocation, CircuitType type) {
-            this.circuitId = circuitId;
-            this.primaryLocation = primaryLocation.clone();
-            this.type = type;
-            this.creationTime = System.currentTimeMillis();
-            this.lastActivityTime = this.creationTime;
-            this.totalPulses = 0;
-            this.isWhitelisted = false;
-            this.isScheduledForShutdown = false;
-            this.graceEndTime = 0;
-        }
+    private static volatile Settings settings = new Settings();
+    /** Null while the module is not running. */
+    private static volatile Policy policy;
+    private static BukkitTask heartbeat;
 
-        // Getters
-        public String getCircuitId() { return circuitId; }
-        public Location getPrimaryLocation() { return primaryLocation.clone(); }
-        public CircuitType getType() { return type; }
-        public long getCreationTime() { return creationTime; }
-        public long getLastActivityTime() { return lastActivityTime; }
-        public int getTotalPulses() { return totalPulses; }
-        public boolean isWhitelisted() { return isWhitelisted; }
-        public boolean isScheduledForShutdown() { return isScheduledForShutdown; }
-        public long getGraceEndTime() { return graceEndTime; }
+    private RedstoneCircuitTracker() {
+    }
 
-        public void recordActivity() {
-            this.lastActivityTime = System.currentTimeMillis();
-            this.totalPulses++;
-        }
+    /** Values of redstone.yml. */
+    private static final class Settings {
+        private boolean always;
+        private Action action = Action.THROTTLE;
+        private int maxChangesPerSecond = 1000;
+        private double extremeMultiplier = 5;
+        private long windowMs = 5_000L;
+        private double clockPulsesPerSecond = 2;
+        private int holdSeconds = 10;
+        private int maxHoldSeconds = 120;
+        private int maxBrokenParts = 10;
+        private int notifyRadius = 48;
+    }
 
-        public void setWhitelisted(boolean whitelisted) {
-            this.isWhitelisted = whitelisted;
-        }
+    /** What applies right now. Recomputed once a second so that events only read it. */
+    private static final class Policy {
+        private final double limit;
+        private final boolean strained;
+        private final boolean suppressClocks;
+        /** 20 divided by TPS: a slow server also shows fewer changes per second. */
+        private final double lagFactor;
 
-        public void scheduleShutdown(long graceTimeMs) {
-            this.isScheduledForShutdown = true;
-            this.graceEndTime = System.currentTimeMillis() + graceTimeMs;
-        }
-
-        public void cancelShutdown() {
-            this.isScheduledForShutdown = false;
-            this.graceEndTime = 0;
-        }
-
-        public boolean isGraceExpired() {
-            return isScheduledForShutdown && System.currentTimeMillis() > graceEndTime;
-        }
-
-        public long getAgeMs() {
-            return System.currentTimeMillis() - creationTime;
-        }
-
-        public double getPulsesPerSecond() {
-            long ageMs = getAgeMs();
-            if (ageMs <= 0) return 0.0;
-            return (double) totalPulses / (ageMs / 1000.0);
+        Policy(double limit, boolean strained, boolean suppressClocks, double lagFactor) {
+            this.limit = limit;
+            this.strained = strained;
+            this.suppressClocks = suppressClocks;
+            this.lagFactor = lagFactor;
         }
     }
 
-    /**
-     * Types of redstone circuits that can be detected and tracked.
-     */
-    public enum CircuitType {
-        CLOCK,          // Repeating circuits (clocks)
-        PULSE,          // Single pulse circuits
-        CONTINUOUS,     // Continuously active circuits
-        COMPLEX,        // Complex multi-component circuits
-        UNKNOWN         // Unclassified circuits
+    /** Redstone activity of one chunk. */
+    private static final class Activity {
+        private final ChunkKey key;
+        private volatile long windowStart;
+        private volatile double lastRate;
+
+        private int changes;
+        private int watchAt = Integer.MAX_VALUE;
+        private boolean strained;
+        private double lagFactor = 1;
+        /** Pulses per part during a watching window, otherwise null. */
+        private Map<Integer, int[]> pulses;
+        private long exemptUntil;
+        private long nextNotice;
+
+        /** Parts that must not switch on, and those that tried. Null when nothing is held. */
+        private volatile Set<Integer> held;
+        private Set<Integer> heldBack;
+        private long holdUntil;
+        private long lastHoldEnd;
+        private int repeats;
+
+        Activity(ChunkKey key) {
+            this.key = key;
+        }
+    }
+
+    // ─── Lifecycle ──────────────────────────────────────────────────────
+
+    /** Loads the settings and starts the once-a-second update. Safe to call again after a reload. */
+    public static synchronized void startCleanupTask() {
+        loadConfig();
+        if (heartbeat != null) {
+            heartbeat.cancel();
+        }
+        refreshPolicy();
+        heartbeat = SchedulerWrapper.runTaskTimer(RedstoneCircuitTracker::beat, HEARTBEAT_TICKS, HEARTBEAT_TICKS);
+    }
+
+    public static void loadConfig() {
+        FileConfiguration config = YamlFiles.load("redstone.yml");
+        Settings loaded = new Settings();
+        loaded.always = "always".equalsIgnoreCase(config.getString("control.when", "under-load"));
+        String action = config.getString("control.action", "throttle");
+        if ("break".equalsIgnoreCase(action)) {
+            loaded.action = Action.BREAK;
+        } else if ("notify".equalsIgnoreCase(action)) {
+            loaded.action = Action.NOTIFY;
+        } else if (!"throttle".equalsIgnoreCase(action)) {
+            LagXpert.getInstance().getLogger().warning("redstone.yml: unknown action '" + action
+                    + "', using throttle. Valid: throttle, break, notify.");
+        }
+        loaded.maxChangesPerSecond = Math.max(50, config.getInt("control.max-changes-per-second", 1000));
+        loaded.extremeMultiplier = config.getDouble("control.extreme-multiplier", 5);
+        loaded.windowMs = clamp(config.getInt("control.window-seconds", 5), 2, 60) * 1000L;
+        loaded.clockPulsesPerSecond = Math.max(0.5, config.getDouble("control.clock-pulses-per-second", 2));
+        loaded.holdSeconds = clamp(config.getInt("control.hold-seconds", 10), 1, 600);
+        loaded.maxHoldSeconds = clamp(config.getInt("control.max-hold-seconds", 120), loaded.holdSeconds, 3600);
+        loaded.maxBrokenParts = clamp(config.getInt("control.max-broken-parts", 10), 1, 100);
+        loaded.notifyRadius = clamp(config.getInt("control.notify-radius", 48), 0, 256);
+        settings = loaded;
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     /**
-     * Records redstone activity at a specific location and analyzes circuit patterns.
+     * Stops tracking and lets every held part run again. A regionised server has no
+     * working world left when it disables plugins; there the parts stay off until
+     * something next to them changes.
+     */
+    public static synchronized void clearAll() {
+        policy = null;
+        if (heartbeat != null) {
+            heartbeat.cancel();
+            heartbeat = null;
+        }
+        boolean running = LagXpert.getInstance().isEnabled();
+        for (Activity activity : CHUNKS.values()) {
+            if (!running && PlatformDetector.isFolia()) {
+                break;
+            }
+            World world = activity.held == null ? null : Bukkit.getWorld(activity.key.getWorld());
+            if (world == null) {
+                continue;
+            }
+            int x = activity.key.getX();
+            int z = activity.key.getZ();
+            if (SchedulerWrapper.isOwned(world, x, z)) {
+                release(activity, world, true);
+            } else if (running) {
+                SchedulerWrapper.runTaskForRegion(world, x, z, () -> release(activity, world, true));
+            }
+        }
+        CHUNKS.clear();
+    }
+
+    private static void beat() {
+        refreshPolicy();
+        long now = System.currentTimeMillis();
+        CHUNKS.values().removeIf(activity ->
+                activity.held == null && now - activity.windowStart >= FORGET_AFTER_MS);
+    }
+
+    private static void refreshPolicy() {
+        EmergencyController controller = EmergencyController.getInstance();
+        double tps = TPSMonitor.getShortTermTPS();
+        boolean strained = controller.isEnabled()
+                ? controller.getCurrentState() != EmergencyController.ServerState.NORMAL
+                : tps < ConfigManager.getTPSWarningThreshold();
+        double multiplier = AdaptiveThresholdEngine.getInstance().getRedstoneMultiplier();
+        policy = new Policy(settings.maxChangesPerSecond * multiplier, strained,
+                controller.isEnabled() && controller.shouldDisableRedstoneClocks(), lagFactor(tps));
+    }
+
+    private static double lagFactor(double tps) {
+        return 20.0 / Math.max(2.0, Math.min(20.0, tps));
+    }
+
+    // ─── Events ─────────────────────────────────────────────────────────
+
+    /**
+     * Records one change of a redstone signal.
      *
-     * @param location The location where redstone activity occurred
-     * @param material The type of redstone component that activated
+     * @return true when the part is being held and must keep its old signal. Only
+     *         switching on is ever refused: a part refused to switch off could stay
+     *         on for ever, because the server does not ask a second time.
      */
-    public static void recordRedstoneActivity(Location location, Material material) {
-        if (location == null || location.getWorld() == null) {
+    public static boolean handle(Block block, int oldCurrent, int newCurrent) {
+        Policy current = policy;
+        if (current == null) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        Activity activity = activityOf(block, now);
+        if (now - activity.windowStart >= settings.windowMs) {
+            finishWindow(activity, block, current, now);
+        }
+        activity.changes++;
+
+        boolean switchesOn = oldCurrent == 0 && newCurrent > 0;
+        Set<Integer> held = activity.held;
+        if (held != null) {
+            if (now > activity.holdUntil + LATE_RELEASE_MS) {
+                activity.holdUntil = now; // The scheduled release never came: ask once more.
+                World world = block.getWorld();
+                SchedulerWrapper.runTaskForRegion(world, activity.key.getX(), activity.key.getZ(),
+                        () -> release(activity, world, false));
+            } else if (switchesOn) {
+                Integer part = pack(block);
+                if (held.contains(part)) {
+                    activity.heldBack.add(part);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (activity.pulses != null) {
+            if (switchesOn) {
+                countPulse(activity.pulses, pack(block));
+            }
+        } else if (activity.changes >= activity.watchAt) {
+            activity.pulses = new HashMap<>();
+            activity.changes = 0;
+            activity.windowStart = now; // Watch the single parts for one full window.
+        }
+        return false;
+    }
+
+    private static Activity activityOf(Block block, long now) {
+        ChunkKey key = new ChunkKey(block.getWorld().getUID(), block.getX() >> 4, block.getZ() >> 4);
+        Activity activity = CHUNKS.get(key);
+        if (activity == null) {
+            activity = new Activity(key);
+            activity.windowStart = now;
+            activity.watchAt = watchThreshold(activity, policy);
+            Activity existing = CHUNKS.putIfAbsent(key, activity);
+            activity = existing == null ? activity : existing;
+        }
+        return activity;
+    }
+
+    private static void countPulse(Map<Integer, int[]> pulses, Integer part) {
+        int[] count = pulses.get(part);
+        if (count != null) {
+            count[0]++;
+        } else if (pulses.size() < MAX_WATCHED_PARTS) {
+            pulses.put(part, new int[]{1});
+        }
+    }
+
+    private static void finishWindow(Activity activity, Block block, Policy current, long now) {
+        long elapsed = Math.max(1L, now - activity.windowStart);
+        int changes = activity.changes;
+        Map<Integer, int[]> pulses = activity.pulses;
+
+        activity.changes = 0;
+        activity.pulses = null;
+        activity.windowStart = now;
+        updateLoad(activity, block, current, changes * 1000.0 / elapsed);
+        activity.lastRate = changes * 1000.0 / elapsed * activity.lagFactor;
+        activity.watchAt = watchThreshold(activity, current);
+
+        if (pulses != null && activity.held == null && now >= activity.exemptUntil) {
+            evaluate(activity, block, current, pulses, elapsed, now);
+        }
+    }
+
+    /** Takes the load from the chunk's own region on Folia, where each region has its own TPS. */
+    private static void updateLoad(Activity activity, Block block, Policy current, double rate) {
+        activity.strained = current != null && current.strained;
+        activity.lagFactor = current == null ? 1 : current.lagFactor;
+        if (current == null || !PlatformDetector.isFolia() || rate < current.limit / 10) {
+            return;
+        }
+        double tps = ServerCompat.getRegionTps(block.getLocation());
+        if (tps >= 0) {
+            activity.lagFactor = lagFactor(tps);
+            activity.strained |= tps < ConfigManager.getTPSWarningThreshold();
+        }
+    }
+
+    /** Changes per second above which the chunk may be acted on now. */
+    private static double actionLimit(Activity activity, Policy current) {
+        if (settings.always || activity.strained) {
+            return current.limit;
+        }
+        return settings.extremeMultiplier > 0
+                ? settings.maxChangesPerSecond * Math.max(1, settings.extremeMultiplier)
+                : Double.MAX_VALUE;
+    }
+
+    /** Number of changes in one window from which on the single parts are watched. */
+    private static int watchThreshold(Activity activity, Policy current) {
+        if (current == null) {
+            return Integer.MAX_VALUE;
+        }
+        double rate = actionLimit(activity, current) / 2;
+        if (current.suppressClocks) {
+            rate = Math.min(rate, settings.clockPulsesPerSecond); // Half of on + off.
+        }
+        double changes = rate * settings.windowMs / 1000.0 / activity.lagFactor;
+        return changes >= Integer.MAX_VALUE ? Integer.MAX_VALUE : Math.max(4, (int) changes);
+    }
+
+    // ─── Decision ───────────────────────────────────────────────────────
+
+    private static void evaluate(Activity activity, Block block, Policy current,
+                                 Map<Integer, int[]> pulses, long elapsed, long now) {
+        boolean overLimit = activity.lastRate >= actionLimit(activity, current);
+        if (!overLimit && !current.suppressClocks) {
+            return;
+        }
+        World world = block.getWorld();
+        Chunk chunk = block.getChunk(); // Loaded and owned: its redstone is ticking.
+        double pulsesNeeded = settings.clockPulsesPerSecond * (overLimit ? 0.5 : 1)
+                * elapsed / 1000.0 / activity.lagFactor;
+        List<Integer> fast = findFastParts(chunk, pulses, Math.max(2, pulsesNeeded));
+        if (fast.isEmpty() && !overLimit) {
             return;
         }
 
-        String locationKey = generateLocationKey(location);
-        long currentTime = System.currentTimeMillis();
-
-        // Update last activity time
-        lastActivityTime.put(locationKey, currentTime);
-
-        // Increment pulse counter for frequency analysis
-        pulseCounters.computeIfAbsent(locationKey, k -> new AtomicInteger(0)).incrementAndGet();
-
-        // Get or create circuit
-        RedstoneCircuit circuit = activeCircuits.get(locationKey);
-        if (circuit == null) {
-            CircuitType detectedType = detectCircuitType(location, material);
-            circuit = new RedstoneCircuit(locationKey, location, detectedType);
-            activeCircuits.put(locationKey, circuit);
-
-            if (ConfigManager.isDebugEnabled()) {
-                LagXpert.getInstance().getLogger().info(
-                        "[RedstoneCircuitTracker] New " + detectedType + " circuit detected at " +
-                                locationToString(location)
-                );
+        Location centre = blockAt(chunk, fast.isEmpty() ? pack(block) : fast.get(0)).getLocation();
+        List<Player> nearby = playersNear(world, centre, Math.max(16, settings.notifyRadius));
+        for (Player player : nearby) {
+            if (player.hasPermission("lagxpert.bypass.redstone")) {
+                activity.exemptUntil = now + EXEMPT_MS;
+                return;
             }
         }
+        ChunkOverloadEvent event = new ChunkOverloadEvent(chunk, "redstone_activity");
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled()) {
+            activity.exemptUntil = now + EXEMPT_MS;
+            return;
+        }
 
-        // Record activity in the circuit
-        circuit.recordActivity();
-
-        // Check if circuit should be flagged for shutdown
-        analyzeCircuitForShutdown(circuit);
-    }
-
-    /**
-     * Detects the type of redstone circuit based on the component and surrounding blocks.
-     */
-    private static CircuitType detectCircuitType(Location location, Material material) {
-        // Simple heuristic-based detection
-        switch (material) {
-            case REPEATER:
-            case COMPARATOR:
-                // Check for clock patterns by looking at nearby repeaters
-                if (hasNearbyRepeaters(location, nearbyRepeaterRadius)) {
-                    return CircuitType.CLOCK;
-                }
-                return CircuitType.PULSE;
-
-            case REDSTONE_WIRE:
-                // Analyze surrounding redstone components
-                if (hasComplexRedstonePattern(location)) {
-                    return CircuitType.COMPLEX;
-                }
-                return CircuitType.CONTINUOUS;
-
-            case REDSTONE_TORCH:
-            case REDSTONE_WALL_TORCH:
-                return CircuitType.CONTINUOUS;
-
-            default:
-                return CircuitType.UNKNOWN;
+        if (fast.isEmpty() || settings.action == Action.NOTIFY) {
+            if (now >= activity.nextNotice) {
+                activity.nextNotice = now + NOTIFY_INTERVAL_MS;
+                report(activity, centre, nearby, ActionLogger.ActionType.REDSTONE_DISABLED, "limits.redstone-busy",
+                        "&eBusy redstone at &f{x} {y} {z}&e: &f{rate}&e changes per second.",
+                        "Busy redstone, nothing changed", 0, 0, true);
+            }
+        } else if (settings.action == Action.BREAK) {
+            breakLater(activity, world, fast.subList(0, Math.min(fast.size(), settings.maxBrokenParts)),
+                    centre, nearby);
+        } else {
+            hold(activity, world, fast, centre, nearby, now);
         }
     }
 
     /**
-     * Checks if there are repeaters nearby that might indicate a clock circuit.
+     * Parts that switched on often enough, fastest first. Wire only follows other parts,
+     * so it is returned only when nothing else in the chunk is driving it. Holding the
+     * driver instead also means that its lost pulse can be repeated afterwards.
      */
-    private static boolean hasNearbyRepeaters(Location center, int radius) {
-        if (center.getWorld() == null) return false;
+    private static List<Integer> findFastParts(Chunk chunk, Map<Integer, int[]> pulses, double needed) {
+        List<Integer> drivers = new ArrayList<>();
+        List<Integer> wires = new ArrayList<>();
+        for (Map.Entry<Integer, int[]> entry : pulses.entrySet()) {
+            if (entry.getValue()[0] < needed) {
+                continue;
+            }
+            Material type = blockAt(chunk, entry.getKey()).getType();
+            if (type == Material.REDSTONE_WIRE) {
+                wires.add(entry.getKey());
+            } else if (isDriver(type)) {
+                drivers.add(entry.getKey());
+            }
+        }
+        List<Integer> fast = drivers.isEmpty() ? wires : drivers;
+        fast.sort((a, b) -> Integer.compare(pulses.get(b)[0], pulses.get(a)[0]));
+        return fast;
+    }
 
-        for (int x = -radius; x <= radius; x++) {
-            for (int y = -radius; y <= radius; y++) {
-                for (int z = -radius; z <= radius; z++) {
-                    Block block = center.clone().add(x, y, z).getBlock();
-                    if (block.getType() == Material.REPEATER || block.getType() == Material.COMPARATOR) {
-                        return true;
-                    }
-                }
+    /** Parts that make clocks run. Levers, buttons, doors and the like are never touched. */
+    private static boolean isDriver(Material type) {
+        return type == Material.REPEATER || type == Material.COMPARATOR || type == Material.OBSERVER
+                || type == Material.REDSTONE_TORCH || type == Material.REDSTONE_WALL_TORCH;
+    }
+
+    // ─── Throttle ───────────────────────────────────────────────────────
+
+    private static void hold(Activity activity, World world, List<Integer> parts, Location centre,
+                             List<Player> nearby, long now) {
+        activity.repeats = activity.lastHoldEnd > 0 && now - activity.lastHoldEnd < REPEAT_WINDOW_MS
+                ? Math.min(activity.repeats + 1, 10) : 0;
+        long seconds = Math.min(settings.maxHoldSeconds, (long) settings.holdSeconds << activity.repeats);
+
+        activity.heldBack = new HashSet<>();
+        activity.holdUntil = now + seconds * 1000L;
+        activity.held = new HashSet<>(parts);
+        // Fewer ticks when the server is slow, so that the pause lasts as long as announced.
+        long ticks = Math.max(1L, Math.round(seconds * 20 / activity.lagFactor));
+        SchedulerWrapper.runTaskForRegionLater(world, activity.key.getX(), activity.key.getZ(),
+                () -> release(activity, world, false), ticks);
+
+        INTERVENTIONS.incrementAndGet();
+        report(activity, centre, nearby, ActionLogger.ActionType.REDSTONE_DISABLED, "limits.redstone-throttled",
+                "&eFast redstone at &f{x} {y} {z}&e is paused for &f{seconds}&e s ({rate} changes per second). "
+                        + "Nothing was removed.",
+                "Paused " + parts.size() + " parts for " + seconds + " s", parts.size(), seconds,
+                activity.repeats == 0);
+    }
+
+    /** Ends a hold and restarts the parts that were kept off. Runs on the thread owning the chunk. */
+    private static void release(Activity activity, World world, boolean immediately) {
+        if (activity.held == null) {
+            return;
+        }
+        List<Integer> parts = new ArrayList<>(activity.heldBack);
+        activity.held = null;
+        activity.heldBack = null;
+        activity.lastHoldEnd = System.currentTimeMillis();
+        activity.windowStart = activity.lastHoldEnd;
+        activity.changes = 0;
+        if (parts.size() > MAX_RESTARTED_PARTS) {
+            parts = parts.subList(0, MAX_RESTARTED_PARTS);
+        }
+        restart(activity.key, world, parts, 0, immediately);
+    }
+
+    private static void restart(ChunkKey key, World world, List<Integer> parts, int from, boolean immediately) {
+        int x = key.getX();
+        int z = key.getZ();
+        if (from >= parts.size() || !world.isChunkLoaded(x, z)) {
+            return;
+        }
+        Chunk chunk = world.getChunkAt(x, z);
+        int to = immediately ? parts.size() : Math.min(parts.size(), from + RESTARTS_PER_TICK);
+        for (Integer part : parts.subList(from, to)) {
+            restart(blockAt(chunk, part));
+        }
+        if (to < parts.size()) {
+            SchedulerWrapper.runTaskForRegionLater(world, x, z,
+                    () -> restart(key, world, parts, to, false), 1L);
+        }
+    }
+
+    /**
+     * Makes a part that was kept off work again. The server asked it once to switch on
+     * and will not ask again by itself, so a clock would otherwise stay dead.
+     */
+    private static void restart(Block block) {
+        Material type = block.getType();
+        if (type != Material.REDSTONE_WIRE && !isDriver(type)) {
+            return; // Changed in the meantime.
+        }
+        BlockData data = block.getBlockData();
+        if (data instanceof Powerable) { // Repeater, comparator, observer: repeat the lost pulse.
+            Powerable powerable = (Powerable) data;
+            if (powerable.isPowered() || data instanceof Repeater && ((Repeater) data).isLocked()) {
+                return;
+            }
+            powerable.setPowered(true);
+            block.setBlockData(data, true);
+            if (type == Material.OBSERVER) {
+                powerable.setPowered(false); // Only its own timer would switch it off.
+                block.setBlockData(data, true);
+                return;
+            }
+        }
+        updateNextTo(block);
+    }
+
+    /**
+     * Gives the block a neighbour update, so that it compares its state with its input:
+     * a nearby air block becomes cave air and air again, which looks the same to players.
+     */
+    private static void updateNextTo(Block block) {
+        World world = block.getWorld();
+        for (BlockFace face : FACES) {
+            Block air = block.getRelative(face);
+            int x = air.getX() >> 4;
+            int z = air.getZ() >> 4;
+            boolean sameChunk = x == block.getX() >> 4 && z == block.getZ() >> 4;
+            if (!sameChunk && !(world.isChunkLoaded(x, z) && SchedulerWrapper.isOwned(world, x, z))) {
+                continue;
+            }
+            if (air.getType() == Material.AIR && !isWatched(air)) {
+                air.setType(Material.CAVE_AIR, true);
+                air.setType(Material.AIR, true);
+                return;
+            }
+        }
+    }
+
+    /** True when an observer touches the block: it would take the update for a real change. */
+    private static boolean isWatched(Block air) {
+        World world = air.getWorld();
+        for (BlockFace face : FACES) {
+            int x = air.getX() + face.getModX() >> 4;
+            int z = air.getZ() + face.getModZ() >> 4;
+            if (world.isChunkLoaded(x, z) && SchedulerWrapper.isOwned(world, x, z)
+                    && air.getRelative(face).getType() == Material.OBSERVER) {
+                return true;
             }
         }
         return false;
     }
 
-    /**
-     * Analyzes if the location has a complex redstone pattern.
-     */
-    private static boolean hasComplexRedstonePattern(Location center) {
-        if (center.getWorld() == null) return false;
+    // ─── Break ──────────────────────────────────────────────────────────
 
-        int redstoneComponents = 0;
-        for (int x = -complexPatternRadiusXZ; x <= complexPatternRadiusXZ; x++) {
-            for (int y = -complexPatternRadiusY; y <= complexPatternRadiusY; y++) {
-                for (int z = -complexPatternRadiusXZ; z <= complexPatternRadiusXZ; z++) {
-                    Block block = center.clone().add(x, y, z).getBlock();
-                    if (isRedstoneComponent(block.getType())) {
-                        redstoneComponents++;
-                    }
-                }
-            }
-        }
-        return redstoneComponents >= complexPatternThreshold;
-    }
-
-    /**
-     * Checks if a material is a redstone component.
-     */
-    private static boolean isRedstoneComponent(Material material) {
-        switch (material) {
-            case REDSTONE_WIRE:
-            case REPEATER:
-            case COMPARATOR:
-            case REDSTONE_TORCH:
-            case REDSTONE_WALL_TORCH:
-            case REDSTONE_BLOCK:
-            case OBSERVER:
-            case PISTON:
-            case STICKY_PISTON:
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    /**
-     * Analyzes a circuit to determine if it should be scheduled for shutdown.
-     */
-    private static void analyzeCircuitForShutdown(RedstoneCircuit circuit) {
-        if (circuit.isWhitelisted() || circuit.isScheduledForShutdown()) {
-            return;
-        }
-
-        // EmergencyController: disable all clocks during emergency/critical
-        if (EmergencyController.getInstance().shouldDisableRedstoneClocks()) {
-            scheduleCircuitShutdown(circuit, "emergency_disable", 0);
-            return;
-        }
-
-        long currentTime = System.currentTimeMillis();
-        String locationKey = circuit.getCircuitId();
-
-        // Redstone tolerance scales with server health: a struggling server puts up
-        // with fewer pulses and shorter continuous activity before intervening.
-        double redstoneMultiplier = AdaptiveThresholdEngine.getInstance()
-                .getMultiplier(AdaptiveThresholdEngine.LimitCategory.REDSTONE);
-
-        // Check pulse frequency
-        AtomicInteger pulseCounter = pulseCounters.get(locationKey);
-        if (pulseCounter != null) {
-            // Reset counter and check if it exceeded limits
-            int pulsesInWindow = pulseCounter.getAndSet(0);
-
-            int effectiveMaxPulses = Math.max(1, (int) Math.floor(maxPulsesPerWindow * redstoneMultiplier));
-
-            if (pulsesInWindow > effectiveMaxPulses) {
-                scheduleCircuitShutdown(circuit, "high_frequency", getGracePeriod(circuit.getType()));
+    /** Breaks the parts on the next tick: the server is in the middle of updating them now. */
+    private static void breakLater(Activity activity, World world, List<Integer> parts, Location centre,
+                                   List<Player> nearby) {
+        int x = activity.key.getX();
+        int z = activity.key.getZ();
+        SchedulerWrapper.runTaskForRegionLater(world, x, z, () -> {
+            if (!world.isChunkLoaded(x, z)) {
                 return;
             }
-        }
-
-        // Check continuous activity duration
-        long activeDuration = currentTime - circuit.getCreationTime();
-        long maxDuration = (long) Math.max(1000L, getMaxDuration(circuit.getType()) * redstoneMultiplier);
-
-        if (activeDuration > maxDuration) {
-            scheduleCircuitShutdown(circuit, "long_duration", getGracePeriod(circuit.getType()));
-        }
-    }
-
-    /**
-     * Schedules a circuit for shutdown with a grace period.
-     */
-    private static void scheduleCircuitShutdown(RedstoneCircuit circuit, String reason, long graceTimeMs) {
-        circuit.scheduleShutdown(graceTimeMs);
-
-        if (ConfigManager.isDebugEnabled()) {
-            LagXpert.getInstance().getLogger().info(
-                    "[RedstoneCircuitTracker] Circuit at " + locationToString(circuit.getPrimaryLocation()) +
-                            " scheduled for shutdown due to: " + reason + ". Grace period: " + (graceTimeMs / 1000) + "s"
-            );
-        }
-
-        // Schedule the actual shutdown
-        new BukkitRunnable() {
-            @Override
-            public void run() {
-                if (circuit.isGraceExpired()) {
-                    shutdownCircuit(circuit, reason);
+            Chunk chunk = world.getChunkAt(x, z);
+            int broken = 0;
+            for (Integer part : parts) {
+                Block block = blockAt(chunk, part);
+                Material type = block.getType();
+                if ((type == Material.REDSTONE_WIRE || isDriver(type)) && block.breakNaturally()) {
+                    broken++;
                 }
             }
-        }.runTaskLater(LagXpert.getInstance(), graceTimeMs / 50); // Convert ms to ticks
+            if (broken == 0) {
+                return;
+            }
+            ChunkBlockCounter.invalidate(chunk);
+            INTERVENTIONS.incrementAndGet();
+            report(activity, centre, nearby, ActionLogger.ActionType.REDSTONE_CIRCUIT_BROKEN, "limits.redstone-broken",
+                    "&eFast redstone at &f{x} {y} {z}&e was stopped: &f{count}&e parts were broken and dropped.",
+                    "Broke " + broken + " parts", broken, 0, true);
+        }, 1L);
     }
 
-    /**
-     * Actually shuts down a circuit using flood-fill to find ALL connected
-     * redstone components, then breaks the circuit at its weakest points.
-     * If flood-fill fails (too large / errors), falls back to single-block break.
-     */
-    private static void shutdownCircuit(RedstoneCircuit circuit, String reason) {
-        Location origin = circuit.getPrimaryLocation();
-        if (origin.getWorld() == null ||
-                !origin.getWorld().isChunkLoaded(origin.getBlockX() >> 4, origin.getBlockZ() >> 4)) {
+    // ─── Reporting ──────────────────────────────────────────────────────
+
+    private static void report(Activity activity, Location where, List<Player> nearby,
+                               ActionLogger.ActionType type, String messageKey, String fallback,
+                               String summary, int count, long seconds, boolean console) {
+        World world = where.getWorld();
+        long rate = Math.round(activity.lastRate);
+        String detail = summary + " at " + where.getBlockX() + " " + where.getBlockY() + " " + where.getBlockZ()
+                + " (" + rate + " changes/s)";
+        boolean underLoad = activity.strained;
+        ActionLogger.getInstance().log(type, world.getName(),
+                world.getName() + "_" + activity.key.getX() + "_" + activity.key.getZ(),
+                detail, count, underLoad ? "emergency" : "auto", true, 0);
+        if (console) {
+            LagXpert.getInstance().getLogger().info("Redstone in " + world.getName() + ": " + detail);
+        }
+        if (!ConfigManager.isAlertsModuleEnabled() || !ConfigManager.shouldAlertOnRedstoneActivity()) {
             return;
         }
-
-        int broken;
-        if (floodFillEnabled) {
-            try {
-                // Attempt flood-fill to find all connected redstone components
-                Set<Location> circuitBlocks = floodFillCircuit(origin);
-                broken = breakCircuitBlocks(circuitBlocks, origin.getWorld());
-            } catch (Exception e) {
-                // Fallback: break just the origin block
-                LagXpert.getInstance().getLogger().warning(
-                        "[RedstoneCircuitTracker] Flood-fill failed, falling back to single-block break: " +
-                                e.getMessage());
-                broken = breakSingleBlock(origin);
-            }
-        } else {
-            broken = breakSingleBlock(origin);
-        }
-
-        if (broken > 0) {
-            ActionLogger.getInstance().log(
-                    ActionLogger.ActionType.REDSTONE_CIRCUIT_BROKEN,
-                    origin.getWorld() != null ? origin.getWorld().getName() : "-",
-                    circuit.getCircuitId(),
-                    "Reason: " + reason + ", Type: " + circuit.getType().name() + ", Blocks broken: " + broken,
-                    broken, "auto", true, 0);
-        }
-
-        // Remove from tracking
-        String locationKey = circuit.getCircuitId();
-        activeCircuits.remove(locationKey);
-        lastActivityTime.remove(locationKey);
-        pulseCounters.remove(locationKey);
-    }
-
-    /**
-     * Flood-fill algorithm: finds all connected redstone component blocks
-     * starting from the origin location. Uses BFS with a safety cap.
-     */
-    private static Set<Location> floodFillCircuit(Location start) {
-        Set<Location> visited = new HashSet<>();
-        Queue<Location> queue = new LinkedList<>();
-        queue.add(start.clone());
-
-        while (!queue.isEmpty() && visited.size() < maxCircuitSize) {
-            Location current = queue.poll();
-            if (!visited.add(current)) continue;
-            if (current.getWorld() == null) continue;
-
-            // Check all 6 adjacent blocks (not diagonals — redstone connects face-to-face)
-            int[][] offsets = {{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}};
-            for (int[] offset : offsets) {
-                Location neighbor = current.clone().add(offset[0], offset[1], offset[2]);
-                if (visited.contains(neighbor)) continue;
-
-                if (isRedstoneComponent(neighbor.getBlock().getType())) {
-                    queue.add(neighbor);
+        Map<String, Object> values = new HashMap<>();
+        values.put("x", where.getBlockX());
+        values.put("y", where.getBlockY());
+        values.put("z", where.getBlockZ());
+        values.put("world", world.getName());
+        values.put("rate", rate);
+        values.put("seconds", seconds);
+        values.put("count", count);
+        String text = null;
+        String alertKey = "redstone_" + world.getName() + "_" + activity.key.getX() + "_" + activity.key.getZ();
+        for (Player player : nearby) {
+            if ((player.hasPermission("lagxpert.alerts.receive") || player.hasPermission("lagxpert.alerts.blocks"))
+                    && AlertCooldownManager.canSendAlert(player, alertKey)) {
+                if (text == null) {
+                    text = MessageManager.getPrefix() + MessageManager.getOrDefault(messageKey, fallback, values);
                 }
+                player.sendMessage(text);
             }
         }
-
-        return visited;
     }
 
-    /**
-     * Breaks redstone components in the identified circuit blocks.
-     * Prioritizes redstone wire (safest to break), then repeaters/comparators.
-     * Drops items naturally so players can recover materials.
-     */
-    private static int breakCircuitBlocks(Set<Location> circuitBlocks, org.bukkit.World world) {
-        int broken = 0;
-
-        // First pass: break redstone wires (safest, least destructive)
-        for (Location loc : circuitBlocks) {
-            if (broken >= maxBreaksPerShutdown) break;
-            if (!world.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
-
-            org.bukkit.block.Block block = loc.getBlock();
-            if (block.getType() == Material.REDSTONE_WIRE ||
-                    block.getType() == Material.REDSTONE_TORCH ||
-                    block.getType() == Material.REDSTONE_WALL_TORCH) {
-                block.breakNaturally();
-                broken++;
+    private static List<Player> playersNear(World world, Location where, int radius) {
+        List<Player> result = new ArrayList<>();
+        for (Player player : world.getPlayers()) {
+            Location location = player.getLocation();
+            double dx = location.getX() - where.getX();
+            double dz = location.getZ() - where.getZ();
+            if (dx * dx + dz * dz <= (double) radius * radius) {
+                result.add(player);
             }
         }
-
-        // Second pass: if circuit still likely active, break repeaters/comparators
-        if (broken < escalateThreshold) {
-            for (Location loc : circuitBlocks) {
-                if (broken >= maxBreaksPerShutdown) break;
-                if (!world.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
-
-                org.bukkit.block.Block block = loc.getBlock();
-                if (block.getType() == Material.REPEATER ||
-                        block.getType() == Material.COMPARATOR) {
-                    block.breakNaturally();
-                    broken++;
-                }
-            }
-        }
-
-        // Third pass: if STILL no blocks broken, break any redstone component
-        if (broken == 0) {
-            for (Location loc : circuitBlocks) {
-                if (broken >= maxBreaksPerShutdown) break;
-                if (!world.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
-
-                org.bukkit.block.Block block = loc.getBlock();
-                if (isRedstoneComponent(block.getType()) && block.getType() != Material.REDSTONE_BLOCK) {
-                    block.breakNaturally();
-                    broken++;
-                }
-            }
-        }
-
-        return broken;
+        return result;
     }
 
-    /**
-     * Fallback: breaks a single redstone wire block at the origin.
-     */
-    private static int breakSingleBlock(Location location) {
-        if (location.getWorld() == null ||
-                !location.getWorld().isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
-            return 0;
-        }
-        org.bukkit.block.Block block = location.getBlock();
-        if (block.getType() == Material.REDSTONE_WIRE) {
-            block.breakNaturally();
-            return 1;
-        }
-        return 0;
+    // ─── Queries ────────────────────────────────────────────────────────
+
+    /** Redstone changes per second (at 20 TPS) in a chunk during its last window, 0 when quiet. */
+    public static double getRecentChangesPerSecond(World world, int chunkX, int chunkZ) {
+        Activity activity = CHUNKS.get(new ChunkKey(world.getUID(), chunkX, chunkZ));
+        return activity == null || System.currentTimeMillis() - activity.windowStart > settings.windowMs * 2
+                ? 0 : activity.lastRate;
     }
 
-    /**
-     * Gets the maximum allowed duration for a circuit type.
-     */
-    private static long getMaxDuration(CircuitType type) {
-        switch (type) {
-            case CLOCK:
-                return ConfigManager.getRedstoneActiveTicks() * 50L;
-            case CONTINUOUS:
-                return maxDurationContinuous;
-            case COMPLEX:
-                return maxDurationComplex;
-            case PULSE:
-                return maxDurationPulse;
-            default:
-                return maxDurationDefault;
-        }
+    /** Changes per second a chunk may cause while the server is under load. */
+    public static double getChangeLimitPerSecond() {
+        Policy current = policy;
+        return current == null ? settings.maxChangesPerSecond : current.limit;
     }
 
-    private static long getGracePeriod(CircuitType type) {
-        switch (type) {
-            case CLOCK:
-                return gracePeriodClock;
-            case CONTINUOUS:
-                return gracePeriodContinuous;
-            case COMPLEX:
-                return gracePeriodComplex;
-            default:
-                return gracePeriodDefault;
-        }
-    }
-
-    /**
-     * Adds a circuit location to the whitelist.
-     */
-    public static void whitelistCircuit(Location location) {
-        String locationKey = generateLocationKey(location);
-        whitelistedCircuits.add(locationKey);
-
-        RedstoneCircuit circuit = activeCircuits.get(locationKey);
-        if (circuit != null) {
-            circuit.setWhitelisted(true);
-            circuit.cancelShutdown();
-        }
-    }
-
-    /**
-     * Removes a circuit location from the whitelist.
-     */
-    public static void unwhitelistCircuit(Location location) {
-        String locationKey = generateLocationKey(location);
-        whitelistedCircuits.remove(locationKey);
-
-        RedstoneCircuit circuit = activeCircuits.get(locationKey);
-        if (circuit != null) {
-            circuit.setWhitelisted(false);
-        }
-    }
-
-    /**
-     * Loads configuration from redstone.yml. Called on plugin startup and reload.
-     */
-    public static void loadConfig() {
-        java.io.File file = new java.io.File(
-                LagXpert.getInstance().getDataFolder(), "redstone.yml");
-        if (!file.exists()) return;
-
-        org.bukkit.configuration.file.FileConfiguration config =
-                org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file);
-
-        String path = "circuit-tracker.";
-
-        // Detection
-        nearbyRepeaterRadius = config.getInt(path + "detection.nearby-repeater-radius", 3);
-        complexPatternRadiusXZ = config.getInt(path + "detection.complex-pattern-radius-xz", 2);
-        complexPatternRadiusY = config.getInt(path + "detection.complex-pattern-radius-y", 1);
-        complexPatternThreshold = config.getInt(path + "detection.complex-pattern-threshold", 5);
-
-        // Pulses
-        pulseMeasurementWindowMs = config.getLong(path + "pulses.measurement-window-ms", 10000);
-        maxPulsesPerWindow = config.getInt(path + "pulses.max-pulses-per-window", 200);
-
-        // Max durations
-        maxDurationContinuous = config.getLong(path + "max-duration.continuous-circuit", 300000);
-        maxDurationComplex = config.getLong(path + "max-duration.complex-circuit", 600000);
-        maxDurationPulse = config.getLong(path + "max-duration.pulse-circuit", 60000);
-        maxDurationDefault = config.getLong(path + "max-duration.unknown-circuit", 180000);
-
-        // Grace periods
-        gracePeriodClock = config.getLong(path + "grace-periods.clock-circuit", 10000);
-        gracePeriodContinuous = config.getLong(path + "grace-periods.continuous-circuit", 30000);
-        gracePeriodComplex = config.getLong(path + "grace-periods.complex-circuit", 60000);
-        gracePeriodDefault = config.getLong(path + "grace-periods.unknown-circuit", 20000);
-
-        // Shutdown
-        floodFillEnabled = config.getBoolean(path + "shutdown.flood-fill-enabled", true);
-        maxCircuitSize = config.getInt(path + "shutdown.max-circuit-size", 200);
-        maxBreaksPerShutdown = config.getInt(path + "shutdown.max-breaks-per-shutdown", 50);
-        escalateThreshold = config.getInt(path + "shutdown.escalate-threshold", 3);
-
-        // Cleanup
-        circuitTimeoutMs = config.getLong(path + "cleanup.inactivity-timeout-ms", 60000);
-        cleanupIntervalTicks = config.getLong(path + "cleanup.interval-ticks", 1200);
-    }
-
-    /**
-     * Starts the cleanup task that removes inactive circuits.
-     */
-    public static void startCleanupTask() {
-        loadConfig(); // Load config before starting
-        new BukkitRunnable() {
-            @Override
-            public void run() {
-                cleanupInactiveCircuits();
-            }
-        }.runTaskTimer(LagXpert.getInstance(), cleanupIntervalTicks, cleanupIntervalTicks);
-    }
-
-    /**
-     * Cleans up circuits that have been inactive for too long.
-     */
-    private static void cleanupInactiveCircuits() {
-        long currentTime = System.currentTimeMillis();
-        AtomicInteger cleanedUp = new AtomicInteger(0);
-
-        activeCircuits.entrySet().removeIf(entry -> {
-            RedstoneCircuit circuit = entry.getValue();
-            if (currentTime - circuit.getLastActivityTime() > circuitTimeoutMs) {
-                String locationKey = entry.getKey();
-                lastActivityTime.remove(locationKey);
-                pulseCounters.remove(locationKey);
-                cleanedUp.incrementAndGet();
-                return true;
-            }
-            return false;
-        });
-
-        if (ConfigManager.isDebugEnabled() && cleanedUp.get() > 0) {
-            LagXpert.getInstance().getLogger().info(
-                    "[RedstoneCircuitTracker] Cleaned up " + cleanedUp.get() + " inactive circuits"
-            );
-        }
-    }
-
-    /**
-     * Gets statistics about currently tracked circuits.
-     */
     public static Map<String, Object> getStatistics() {
-        Map<String, Object> stats = new ConcurrentHashMap<>();
-
-        stats.put("total_circuits", activeCircuits.size());
-        stats.put("whitelisted_circuits", whitelistedCircuits.size());
-
-        Map<CircuitType, Integer> typeCount = new ConcurrentHashMap<>();
-        int scheduledForShutdown = 0;
-
-        for (RedstoneCircuit circuit : activeCircuits.values()) {
-            typeCount.merge(circuit.getType(), 1, Integer::sum);
-            if (circuit.isScheduledForShutdown()) {
-                scheduledForShutdown++;
+        int heldChunks = 0;
+        int heldParts = 0;
+        for (Activity activity : CHUNKS.values()) {
+            Set<Integer> held = activity.held;
+            if (held != null) {
+                heldChunks++;
+                heldParts += held.size();
             }
         }
-
-        stats.put("circuits_by_type", typeCount);
-        stats.put("circuits_scheduled_shutdown", scheduledForShutdown);
-
+        Map<String, Object> stats = new LinkedHashMap<>();
+        stats.put("active_chunks", CHUNKS.size());
+        stats.put("paused_chunks", heldChunks);
+        stats.put("paused_parts", heldParts);
+        stats.put("interventions", INTERVENTIONS.get());
         return stats;
     }
 
-    /**
-     * Generates a unique location key for tracking.
-     */
-    private static String generateLocationKey(Location location) {
-        if (location.getWorld() == null) {
-            return "invalid_location";
-        }
-        return location.getWorld().getName() + "_" +
-                location.getBlockX() + "_" +
-                location.getBlockY() + "_" +
-                location.getBlockZ();
+    // ─── Positions ──────────────────────────────────────────────────────
+
+    /** Position inside its chunk in one number. */
+    private static int pack(Block block) {
+        return block.getY() << 8 | (block.getZ() & 15) << 4 | block.getX() & 15;
     }
 
-    /**
-     * Converts a location to a readable string.
-     */
-    private static String locationToString(Location location) {
-        if (location == null || location.getWorld() == null) {
-            return "invalid_location";
-        }
-        return location.getWorld().getName() + " (" +
-                location.getBlockX() + ", " +
-                location.getBlockY() + ", " +
-                location.getBlockZ() + ")";
-    }
-
-    /**
-     * Clears all tracked data. Used during plugin reload.
-     */
-    public static void clearAll() {
-        activeCircuits.clear();
-        lastActivityTime.clear();
-        pulseCounters.clear();
-        whitelistedCircuits.clear();
+    private static Block blockAt(Chunk chunk, int packed) {
+        return chunk.getBlock(packed & 15, packed >> 8, packed >> 4 & 15);
     }
 }

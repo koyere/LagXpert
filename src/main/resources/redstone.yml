@@ -1,80 +1,49 @@
-# LagXpert - Redstone Control Configuration
+# LagXpert - Redstone control
 # -----------------------------------------------------------------------------
-# Configures the behavior of the redstone control system.
-# This system aims to prevent lag caused by redstone mechanisms that remain
-# active for excessively long periods or update too rapidly.
+# Finds chunks where redstone switches so often that it slows the server down
+# and pauses only the parts that switch fast. Lamps, doors, levers and slow
+# machines are left alone. Redstone that is simply on costs nothing.
+# Needs 'modules.redstone: true' in config.yml.
 #
-# IMPORTANT: The entire redstone control module must first be enabled via
-# 'modules.redstone: true' in the main 'config.yml'.
-# Settings in this file only apply if that master module toggle is active.
+# Players near a machine with lagxpert.bypass.redstone keep it from being paused.
 # -----------------------------------------------------------------------------
 
 control:
-  # Maximum duration (in server ticks) that a redstone wire may remain
-  # continuously powered before LagXpert intervenes.
-  # 1 second = 20 ticks. Default: 100 ticks = 5 seconds.
-  # Set to 0 or a negative value to disable this specific duration check.
-  redstone-active-ticks: 100
+  # When to act:
+  #   under-load = only while the server is struggling (recommended)
+  #   always     = whenever a chunk is over the limit
+  when: under-load
 
-# Advanced Circuit Tracking (v2.7+)
-# Settings for the RedstoneCircuitTracker's detection and shutdown behavior.
-circuit-tracker:
-  # Circuit classification thresholds
-  detection:
-    # Search radius for detecting nearby repeaters (clock detection)
-    nearby-repeater-radius: 3
+  # What to do:
+  #   throttle = pause the fast parts for some seconds; nothing is removed
+  #   break    = break the fastest parts and drop them as items
+  #   notify   = only tell staff and write it to the log
+  action: throttle
 
-    # Search radius for complex pattern detection
-    complex-pattern-radius-xz: 2
-    complex-pattern-radius-y: 1
+  # Redstone changes per second allowed in one chunk.
+  # A small fast clock causes about 100, a large farm a few hundred.
+  # Lower it to act earlier.
+  max-changes-per-second: 1000
 
-    # Minimum number of redstone components in range to classify as "complex"
-    complex-pattern-threshold: 5
+  # Also act on a healthy server when a chunk is this many times over the limit.
+  # 0 = never act on a healthy server.
+  extreme-multiplier: 5
 
-  # Pulse frequency analysis
-  pulses:
-    # Time window for measuring pulse frequency (milliseconds)
-    measurement-window-ms: 10000
-    # Maximum pulses allowed in the measurement window before triggering shutdown
-    max-pulses-per-window: 200
+  # How long a chunk is measured before a decision, in seconds.
+  window-seconds: 5
 
-  # Maximum activity duration per circuit type (milliseconds)
-  # After this duration, the circuit is scheduled for shutdown
-  max-duration:
-    clock-circuit: 5000        # Clock circuit (inherits redstone-active-ticks)
-    continuous-circuit: 300000 # 5 minutes
-    complex-circuit: 600000    # 10 minutes
-    pulse-circuit: 60000       # 1 minute
-    unknown-circuit: 180000    # 3 minutes
+  # A part counts as a clock when it switches on this often per second.
+  # In the worst server states every clock is paused, even in chunks below the
+  # limit (see 'disable-redstone-clocks' in emergency-controller.yml).
+  clock-pulses-per-second: 2.0
 
-  # Grace periods before shutdown per circuit type (milliseconds)
-  # Players are warned during this period before redstone is cut
-  grace-periods:
-    clock-circuit: 10000       # 10 seconds
-    continuous-circuit: 30000  # 30 seconds
-    complex-circuit: 60000     # 1 minute
-    unknown-circuit: 20000     # 20 seconds
+  # Length of a pause in seconds. Each further pause of the same chunk within
+  # 5 minutes lasts twice as long, up to the maximum.
+  hold-seconds: 10
+  max-hold-seconds: 120
 
-  # Shutdown behavior
-  shutdown:
-    # Enable flood-fill circuit analysis (finds ALL connected components)
-    # When disabled, only the single origin block is broken
-    flood-fill-enabled: true
+  # Only for 'action: break': most parts broken at once.
+  max-broken-parts: 10
 
-    # Maximum blocks to analyze in flood-fill (safety cap against infinite loops)
-    max-circuit-size: 200
-
-    # Maximum blocks to break per circuit shutdown (safety cap)
-    max-breaks-per-shutdown: 50
-
-    # Threshold: if first pass (wires/torches) breaks fewer than this many blocks,
-    # escalate to second pass (repeaters/comparators)
-    escalate-threshold: 3
-
-  # Inactive circuit cleanup
-  cleanup:
-    # Time (ms) without activity before a circuit is considered dead and removed from tracking
-    inactivity-timeout-ms: 60000
-
-    # Interval (ticks) between cleanup cycles
-    interval-ticks: 1200
+  # Staff (lagxpert.alerts.receive) within this many blocks are told where it happened.
+  notify-radius: 48
